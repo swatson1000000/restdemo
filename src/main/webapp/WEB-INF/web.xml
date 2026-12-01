@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="https://jakarta.ee/xml/ns/jakartaee"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="https://jakarta.ee/xml/ns/jakartaee
+                             https://jakarta.ee/xml/ns/jakartaee/web-app_6_0.xsd"
+         version="6.0">
+
+    <security-constraint>
+        <display-name>Inventory API requires authentication</display-name>
+        <web-resource-collection>
+            <web-resource-name>inventory</web-resource-name>
+            <url-pattern>/api/inventory/*</url-pattern>
+        </web-resource-collection>
+        <auth-constraint>
+            <role-name>inventory-user</role-name>
+        </auth-constraint>
+    </security-constraint>
+
+    <security-constraint>
+        <display-name>Customer API requires authentication</display-name>
+        <web-resource-collection>
+            <web-resource-name>customer</web-resource-name>
+            <url-pattern>/api/customer/*</url-pattern>
+        </web-resource-collection>
+        <auth-constraint>
+            <role-name>inventory-user</role-name>
+        </auth-constraint>
+    </security-constraint>
+
+    <login-config>
+        <auth-method>BASIC</auth-method>
+        <realm-name>file</realm-name>
+    </login-config>
+
+    <security-role>
+        <role-name>inventory-user</role-name>
+    </security-role>
+</web-app>

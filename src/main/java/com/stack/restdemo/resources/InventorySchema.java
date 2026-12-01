@@ -20,6 +20,10 @@ public class InventorySchema {
     @Resource(lookup = "jdbc/steve")
     private DataSource ds;
 
+    void setDataSource(DataSource ds) {
+        this.ds = ds;
+    }
+
     @PostConstruct
     public void init() {
         String[] ddl = {
@@ -33,19 +37,46 @@ public class InventorySchema {
                 "ALTER TABLE " + TABLE + " ALTER COLUMN product DROP NOT NULL",
                 "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS item_id BIGINT",
                 "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS op TEXT",
+                "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS is_current BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS price NUMERIC(10,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS changed_by TEXT NOT NULL DEFAULT 'anonymous'",
                 "UPDATE " + TABLE + " SET item_id = id WHERE item_id IS NULL",
                 "UPDATE " + TABLE + " SET op = CASE"
                         + "  WHEN product IS NOT NULL AND previous_value IS NULL THEN 'add'"
                         + "  WHEN product IS NOT NULL AND previous_value IS NOT NULL THEN 'update'"
                         + "  WHEN product IS NULL THEN 'delete' END"
                         + " WHERE op IS NULL",
+                "UPDATE " + TABLE + " SET is_current = TRUE WHERE id IN ("
+                        + "  SELECT DISTINCT ON (item_id) id FROM " + TABLE
+                        + "  ORDER BY item_id, id DESC)",
                 "CREATE INDEX IF NOT EXISTS inventory_item_id_idx ON " + TABLE + " (item_id)",
-                "CREATE OR REPLACE FUNCTION \"STEVE\".inv_set_item_id()"
+                "INSERT INTO " + TABLE + " (item_id, product, previous_value, op, is_current)"
+                        + " SELECT item_id, NULL, product, 'dedup', TRUE FROM ("
+                        + "   SELECT id, item_id, product,"
+                        + "          ROW_NUMBER() OVER (PARTITION BY product ORDER BY id DESC) AS rn"
+                        + "   FROM " + TABLE + " WHERE is_current AND product IS NOT NULL"
+                        + " ) t WHERE rn > 1",
+                "UPDATE " + TABLE + " SET is_current = FALSE WHERE id IN ("
+                        + "   SELECT id FROM ("
+                        + "     SELECT id, product,"
+                        + "            ROW_NUMBER() OVER (PARTITION BY product ORDER BY id DESC) AS rn"
+                        + "     FROM " + TABLE + " WHERE is_current AND product IS NOT NULL"
+                        + "   ) t WHERE rn > 1)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS inventory_product_unique_idx ON " + TABLE
+                        + " (product) WHERE is_current AND product IS NOT NULL",
+                "CREATE OR REPLACE FUNCTION \"STEVE\".inv_make_current()"
                         + " RETURNS TRIGGER AS $$"
-                        + " BEGIN IF NEW.item_id IS NULL THEN NEW.item_id := NEW.id; END IF;"
-                        + " RETURN NEW; END; $$ LANGUAGE plpgsql",
-                "CREATE OR REPLACE TRIGGER inv_set_item_id BEFORE INSERT ON " + TABLE
-                        + " FOR EACH ROW EXECUTE FUNCTION \"STEVE\".inv_set_item_id()"
+                        + " BEGIN"
+                        + "   IF NEW.item_id IS NULL THEN NEW.item_id := NEW.id; END IF;"
+                        + "   UPDATE \"STEVE\".inventory SET is_current = FALSE"
+                        + "     WHERE item_id = NEW.item_id AND is_current;"
+                        + "   NEW.is_current := TRUE;"
+                        + "   RETURN NEW;"
+                        + " END; $$ LANGUAGE plpgsql",
+                "DROP TRIGGER IF EXISTS inv_set_item_id ON " + TABLE,
+                "CREATE OR REPLACE TRIGGER inv_make_current BEFORE INSERT ON " + TABLE
+                        + " FOR EACH ROW EXECUTE FUNCTION \"STEVE\".inv_make_current()"
         };
         try (Connection c = ds.getConnection();
              Statement st = c.createStatement()) {

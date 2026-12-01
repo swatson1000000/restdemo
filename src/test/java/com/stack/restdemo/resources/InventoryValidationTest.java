@@ -4,83 +4,112 @@ import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 /**
- * Covers the input-validation branches of {@link inventory} that return a
- * {@code BAD_REQUEST} response before touching the injected {@code DataSource}.
- * Full CRUD paths require Postgres and are exercised via integration tests.
+ * Covers the input-validation branches of {@link Inventory} that return a
+ * BAD_REQUEST response before touching the injected DataSource.
+ * Bean-Validation triggered failures (null/empty body, @NotBlank on add) are
+ * exercised via the ExceptionMapper in integration/regression tests.
  */
 class InventoryValidationTest {
 
-    private final inventory resource = new inventory();
+    private final Inventory resource = new Inventory();
 
-    @Test
-    void addRejectsNullProduct() {
-        Response r = resource.addproducts(null);
-        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Product cannot be null or empty\n", r.getEntity());
+    private static void assertMessage(String expected, Response r) {
+        Object entity = r.getEntity();
+        Message m = assertInstanceOf(Message.class, entity);
+        assertEquals(expected, m.message());
     }
 
     @Test
-    void addRejectsEmptyProduct() {
-        Response r = resource.addproducts("");
-        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Product cannot be null or empty\n", r.getEntity());
-    }
-
-    @Test
-    void deleteRejectsNullProduct() {
+    void deleteRejectsNullProduct() throws Exception {
         Response r = resource.deleteproducts(null);
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Product cannot be null or empty\n", r.getEntity());
+        assertMessage("Product cannot be null or empty", r);
     }
 
     @Test
-    void deleteRejectsEmptyProduct() {
+    void deleteRejectsEmptyProduct() throws Exception {
         Response r = resource.deleteproducts("");
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Product cannot be null or empty\n", r.getEntity());
+        assertMessage("Product cannot be null or empty", r);
     }
 
     @Test
-    void historyRejectsNullProduct() {
+    void restoreRejectsNullProduct() throws Exception {
+        Response r = resource.restoreproduct(null);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("Product cannot be null or empty", r);
+    }
+
+    @Test
+    void restoreRejectsEmptyProduct() throws Exception {
+        Response r = resource.restoreproduct("");
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("Product cannot be null or empty", r);
+    }
+
+    @Test
+    void historyRejectsNullProduct() throws Exception {
         Response r = resource.historyFor(null);
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Product cannot be null or empty\n", r.getEntity());
+        assertMessage("Product cannot be null or empty", r);
     }
 
     @Test
-    void historyRejectsEmptyProduct() {
+    void historyRejectsEmptyProduct() throws Exception {
         Response r = resource.historyFor("");
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Product cannot be null or empty\n", r.getEntity());
+        assertMessage("Product cannot be null or empty", r);
     }
 
     @Test
-    void updateRejectsNullOldProduct() {
-        Response r = resource.updateproduct(null, "new");
+    void updateRejectsNullOldProduct() throws Exception {
+        Response r = resource.updateproduct(null, new Product("new", null, null));
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Both path product and body value are required\n", r.getEntity());
+        assertMessage("Path product is required", r);
     }
 
     @Test
-    void updateRejectsEmptyOldProduct() {
-        Response r = resource.updateproduct("", "new");
+    void updateRejectsEmptyOldProduct() throws Exception {
+        Response r = resource.updateproduct("", new Product("new", null, null));
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Both path product and body value are required\n", r.getEntity());
+        assertMessage("Path product is required", r);
     }
 
     @Test
-    void updateRejectsNullNewProduct() {
+    void updateRejectsNullBody() throws Exception {
         Response r = resource.updateproduct("old", null);
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Both path product and body value are required\n", r.getEntity());
+        assertMessage("At least one of product, quantity, price must be supplied", r);
     }
 
     @Test
-    void updateRejectsEmptyNewProduct() {
-        Response r = resource.updateproduct("old", "");
+    void updateRejectsAllNullFields() throws Exception {
+        Response r = resource.updateproduct("old", new Product(null, null, null));
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertEquals("Both path product and body value are required\n", r.getEntity());
+        assertMessage("At least one of product, quantity, price must be supplied", r);
+    }
+
+    @Test
+    void updateRejectsEmptyNewProduct() throws Exception {
+        Response r = resource.updateproduct("old", new Product("", null, null));
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("product in body must be non-empty", r);
+    }
+
+    @Test
+    void getRejectsInvalidLimit() throws Exception {
+        Response r = resource.getproducts(null, 0, 0);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("limit must be between 1 and 1000", r);
+    }
+
+    @Test
+    void getRejectsNegativeOffset() throws Exception {
+        Response r = resource.getproducts(null, 10, -1);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("offset must be >= 0", r);
     }
 }

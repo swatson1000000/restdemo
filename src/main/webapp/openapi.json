@@ -1,0 +1,266 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "restdemo inventory API",
+    "version": "1.0.0",
+    "description": "CRUD + audit log inventory service running on GlassFish 8."
+  },
+  "servers": [
+    { "url": "/restdemo/api" }
+  ],
+  "paths": {
+    "/inventory/get": {
+      "get": {
+        "summary": "List current (non-deleted) products",
+        "parameters": [
+          { "name": "q", "in": "query", "required": false,
+            "schema": { "type": "string" },
+            "description": "Case-insensitive substring filter on product name." },
+          { "name": "limit", "in": "query", "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } },
+          { "name": "offset", "in": "query", "required": false,
+            "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of products.",
+            "headers": {
+              "X-Total-Count": {
+                "schema": { "type": "integer" },
+                "description": "Total matching rows (independent of limit/offset)."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Product" } }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/inventory/get_deleted": {
+      "get": {
+        "summary": "List current rows including soft-deleted items",
+        "responses": {
+          "200": {
+            "description": "All current rows; deleted items carry deleted=true.",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/ProductSnapshot" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/inventory/add": {
+      "post": {
+        "summary": "Create a new product",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ProductCreate" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created product with defaults applied.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Product" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/inventory/update/{product}": {
+      "put": {
+        "summary": "Partially update a product (null fields unchanged)",
+        "parameters": [
+          { "name": "product", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/Product" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Update applied.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Message" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/inventory/delete/{product}": {
+      "delete": {
+        "summary": "Soft-delete a product (writes audit row with op='delete')",
+        "parameters": [
+          { "name": "product", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Message" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/inventory/restore/{product}": {
+      "post": {
+        "summary": "Undelete a previously soft-deleted product",
+        "parameters": [
+          { "name": "product", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restored with previous quantity/price.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Message" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/inventory/history/{product}": {
+      "get": {
+        "summary": "Full audit log for a product's lifecycle",
+        "parameters": [
+          { "name": "product", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "History of operations for the matching item_id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HistoryResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "summary": "Service + database readiness",
+        "responses": {
+          "200": {
+            "description": "Service is up.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Health" } }
+            }
+          },
+          "503": {
+            "description": "Service is down.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Health" } }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Product": {
+        "type": "object",
+        "properties": {
+          "product": { "type": "string" },
+          "quantity": { "type": "integer" },
+          "price": { "type": "number", "format": "double" }
+        }
+      },
+      "ProductCreate": {
+        "type": "object",
+        "required": ["product"],
+        "properties": {
+          "product": { "type": "string", "minLength": 1 },
+          "quantity": { "type": "integer", "minimum": 0 },
+          "price": { "type": "number", "format": "double", "minimum": 0 }
+        }
+      },
+      "ProductSnapshot": {
+        "type": "object",
+        "properties": {
+          "product": { "type": "string" },
+          "quantity": { "type": "integer" },
+          "price": { "type": "number", "format": "double" },
+          "deleted": { "type": "boolean" }
+        }
+      },
+      "HistoryEntry": {
+        "type": "object",
+        "properties": {
+          "seq": { "type": "integer" },
+          "at": { "type": "string", "format": "date-time" },
+          "op": { "type": "string", "enum": ["add", "update", "delete", "restore", "dedup"] },
+          "from": { "type": "string", "nullable": true },
+          "to": { "type": "string", "nullable": true },
+          "quantity": { "type": "integer" },
+          "price": { "type": "number", "format": "double" },
+          "changedBy": { "type": "string" }
+        }
+      },
+      "HistoryResponse": {
+        "type": "object",
+        "properties": {
+          "itemId": { "type": "integer" },
+          "entries": { "type": "array", "items": { "$ref": "#/components/schemas/HistoryEntry" } }
+        }
+      },
+      "Message": {
+        "type": "object",
+        "properties": {
+          "message": { "type": "string" }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string" },
+          "db": { "type": "string" }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Validation failure.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Message" } }
+        }
+      },
+      "NotFound": {
+        "description": "Resource does not exist.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Message" } }
+        }
+      },
+      "Conflict": {
+        "description": "Resource with that name already current.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Message" } }
+        }
+      }
+    }
+  }
+}

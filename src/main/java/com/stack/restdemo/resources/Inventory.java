@@ -1,0 +1,305 @@
+package com.stack.restdemo.resources;
+
+import java.math.BigDecimal;
+import java.security.Principal;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.util.ArrayList;
+import java.util.List;
+
+import javax.sql.DataSource;
+
+import jakarta.annotation.Resource;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
+import jakarta.ws.rs.DefaultValue;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.SecurityContext;
+
+@Path("inventory")
+public class Inventory {
+
+    private static final String TABLE = "\"STEVE\".inventory";
+
+    @Resource(lookup = "jdbc/steve")
+    private DataSource ds;
+
+    @Context
+    private SecurityContext security;
+
+    void setDataSource(DataSource ds) {
+        this.ds = ds;
+    }
+
+    void setSecurityContext(SecurityContext ctx) {
+        this.security = ctx;
+    }
+
+    private String currentUser() {
+        if (security == null) return "anonymous";
+        Principal p = security.getUserPrincipal();
+        return p == null ? "anonymous" : p.getName();
+    }
+
+    @POST
+    @Path("add")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response addproducts(@NotNull @Valid ProductCreate body) throws SQLException {
+        int qty = body.quantity() == null ? 0 : body.quantity();
+        BigDecimal price = body.price() == null ? BigDecimal.ZERO : body.price();
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "INSERT INTO " + TABLE
+                             + " (product, previous_value, op, quantity, price, changed_by)"
+                             + " VALUES (?, NULL, 'add', ?, ?, ?)")) {
+            ps.setString(1, body.product());
+            ps.setInt(2, qty);
+            ps.setBigDecimal(3, price);
+            ps.setString(4, currentUser());
+            ps.executeUpdate();
+            return Response.ok(new Product(body.product(), qty, price)).build();
+        }
+    }
+
+    @GET
+    @Path("get")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getproducts(
+            @QueryParam("q") String q,
+            @QueryParam("limit") @DefaultValue("100") int limit,
+            @QueryParam("offset") @DefaultValue("0") int offset) throws SQLException {
+        if (limit < 1 || limit > 1000) {
+            return bad("limit must be between 1 and 1000");
+        }
+        if (offset < 0) {
+            return bad("offset must be >= 0");
+        }
+        String like = q == null || q.isEmpty() ? null : "%" + q + "%";
+        try (Connection c = ds.getConnection()) {
+            long total;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT COUNT(*) FROM " + TABLE
+                            + " WHERE is_current AND product IS NOT NULL"
+                            + "   AND (CAST(? AS TEXT) IS NULL OR product ILIKE ?)")) {
+                ps.setString(1, like);
+                ps.setString(2, like);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    total = rs.getLong(1);
+                }
+            }
+
+            List<Product> items = new ArrayList<>();
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT product, quantity, price FROM " + TABLE
+                            + " WHERE is_current AND product IS NOT NULL"
+                            + "   AND (CAST(? AS TEXT) IS NULL OR product ILIKE ?)"
+                            + " ORDER BY item_id LIMIT ? OFFSET ?")) {
+                ps.setString(1, like);
+                ps.setString(2, like);
+                ps.setInt(3, limit);
+                ps.setInt(4, offset);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        items.add(new Product(rs.getString(1), rs.getInt(2), rs.getBigDecimal(3)));
+                    }
+                }
+            }
+            return Response.ok(items).header("X-Total-Count", total).build();
+        }
+    }
+
+    @GET
+    @Path("get_deleted")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getproductsIncludingDeleted() throws SQLException {
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT product, previous_value, quantity, price FROM " + TABLE
+                             + " WHERE is_current"
+                             + " ORDER BY (product IS NULL), item_id");
+             ResultSet rs = ps.executeQuery()) {
+            List<ProductSnapshot> items = new ArrayList<>();
+            while (rs.next()) {
+                String prod = rs.getString(1);
+                String prev = rs.getString(2);
+                int qty = rs.getInt(3);
+                BigDecimal price = rs.getBigDecimal(4);
+                if (prod != null) {
+                    items.add(new ProductSnapshot(prod, qty, price, false));
+                } else {
+                    items.add(new ProductSnapshot(
+                            prev == null ? "(unknown)" : prev, qty, price, true));
+                }
+            }
+            return Response.ok(items).build();
+        }
+    }
+
+    @PUT
+    @Path("update/{product}")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response updateproduct(@PathParam("product") String oldProduct, Product body)
+            throws SQLException {
+        if (oldProduct == null || oldProduct.isEmpty()) {
+            return bad("Path product is required");
+        }
+        if (body == null
+                || (body.product() == null && body.quantity() == null && body.price() == null)) {
+            return bad("At least one of product, quantity, price must be supplied");
+        }
+        if (body.product() != null && body.product().isEmpty()) {
+            return bad("product in body must be non-empty");
+        }
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "INSERT INTO " + TABLE
+                             + " (item_id, product, previous_value, op, quantity, price, changed_by)"
+                             + " SELECT item_id, COALESCE(?, product), product, 'update',"
+                             + "        COALESCE(?, quantity), COALESCE(?, price), ?"
+                             + " FROM " + TABLE
+                             + " WHERE is_current AND product = ?")) {
+            ps.setString(1, body.product());
+            if (body.quantity() == null) {
+                ps.setNull(2, Types.INTEGER);
+            } else {
+                ps.setInt(2, body.quantity());
+            }
+            if (body.price() == null) {
+                ps.setNull(3, Types.NUMERIC);
+            } else {
+                ps.setBigDecimal(3, body.price());
+            }
+            ps.setString(4, currentUser());
+            ps.setString(5, oldProduct);
+            int rows = ps.executeUpdate();
+            if (rows > 0) {
+                return Response.ok(new Message("Product: " + oldProduct + " updated")).build();
+            }
+            return notFound("Product not found");
+        }
+    }
+
+    @DELETE
+    @Path("delete/{product}")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response deleteproducts(@PathParam("product") String product) throws SQLException {
+        if (product == null || product.isEmpty()) {
+            return bad("Product cannot be null or empty");
+        }
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "INSERT INTO " + TABLE
+                             + " (item_id, product, previous_value, op, quantity, price, changed_by)"
+                             + " SELECT item_id, NULL, product, 'delete', quantity, price, ?"
+                             + " FROM " + TABLE
+                             + " WHERE is_current AND product = ?")) {
+            ps.setString(1, currentUser());
+            ps.setString(2, product);
+            int rows = ps.executeUpdate();
+            if (rows > 0) {
+                return Response.ok(
+                        new Message("Product: " + product + " removed successfully")).build();
+            }
+            return notFound("Product not found");
+        }
+    }
+
+    @POST
+    @Path("restore/{product}")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response restoreproduct(@PathParam("product") String product) throws SQLException {
+        if (product == null || product.isEmpty()) {
+            return bad("Product cannot be null or empty");
+        }
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "INSERT INTO " + TABLE
+                             + " (item_id, product, previous_value, op, quantity, price, changed_by)"
+                             + " SELECT item_id, previous_value, NULL, 'restore', quantity, price, ?"
+                             + " FROM " + TABLE
+                             + " WHERE is_current AND product IS NULL AND previous_value = ?"
+                             + " ORDER BY id DESC LIMIT 1")) {
+            ps.setString(1, currentUser());
+            ps.setString(2, product);
+            int rows = ps.executeUpdate();
+            if (rows > 0) {
+                return Response.ok(new Message("Product: " + product + " restored")).build();
+            }
+            return notFound("No deleted product with value " + product);
+        }
+    }
+
+    @GET
+    @Path("history/{product}")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response historyFor(@PathParam("product") String product) throws SQLException {
+        if (product == null || product.isEmpty()) {
+            return bad("Product cannot be null or empty");
+        }
+        try (Connection c = ds.getConnection()) {
+            long itemId;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT item_id FROM " + TABLE
+                            + " WHERE product = ? OR previous_value = ?"
+                            + " ORDER BY id DESC LIMIT 1")) {
+                ps.setString(1, product);
+                ps.setString(2, product);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return notFound("No item with value " + product);
+                    }
+                    itemId = rs.getLong(1);
+                }
+            }
+
+            List<HistoryEntry> entries = new ArrayList<>();
+            int n = 0;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT id, op, product, previous_value, quantity, price,"
+                            + "       changed_at, changed_by"
+                            + " FROM " + TABLE + " WHERE item_id = ? ORDER BY id")) {
+                ps.setLong(1, itemId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        n++;
+                        entries.add(new HistoryEntry(
+                                n,
+                                rs.getTimestamp("changed_at").toInstant().toString(),
+                                rs.getString("op"),
+                                rs.getString("previous_value"),
+                                rs.getString("product"),
+                                rs.getInt("quantity"),
+                                rs.getBigDecimal("price"),
+                                rs.getString("changed_by")));
+                    }
+                }
+            }
+            return Response.ok(new HistoryResponse(itemId, entries)).build();
+        }
+    }
+
+    private static Response bad(String msg) {
+        return Response.status(Response.Status.BAD_REQUEST).entity(new Message(msg)).build();
+    }
+
+    private static Response notFound(String msg) {
+        return Response.status(Response.Status.NOT_FOUND).entity(new Message(msg)).build();
+    }
+}
