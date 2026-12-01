@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Login</title>
+    <style>
+        body { font-family: system-ui, sans-serif; display: flex; justify-content: center;
+               align-items: center; min-height: 100vh; margin: 0; background: #f4f6f8; }
+        form { background: #fff; padding: 2rem 2.5rem; border-radius: 8px;
+               box-shadow: 0 2px 8px rgba(0,0,0,0.08); width: 320px; }
+        h1 { margin: 0 0 1.25rem; font-size: 1.25rem; }
+        label { display: block; margin-top: 0.75rem; font-size: 0.9rem; color: #333; }
+        input { width: 100%; padding: 0.5rem; margin-top: 0.25rem; border: 1px solid #ccc;
+                border-radius: 4px; box-sizing: border-box; font-size: 1rem; }
+        button { margin-top: 1.25rem; width: 100%; padding: 0.6rem; background: #2563eb;
+                 color: #fff; border: 0; border-radius: 4px; font-size: 1rem; cursor: pointer; }
+        button:hover { background: #1d4ed8; }
+        #status { margin-top: 1rem; font-size: 0.9rem; min-height: 1.2em; }
+        .ok   { color: #15803d; word-break: break-all; }
+        .err  { color: #b91c1c; }
+    </style>
+</head>
+<body>
+<form id="loginForm">
+    <h1>Sign in</h1>
+    <label>UserName
+        <input type="text" name="username" autocomplete="username" required autofocus>
+    </label>
+    <label>Password
+        <input type="password" name="password" autocomplete="current-password" required>
+    </label>
+    <button type="submit">Log in</button>
+    <div id="status"></div>
+</form>
+<script>
+    const form = document.getElementById('loginForm');
+    const status = document.getElementById('status');
+    form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        status.textContent = '';
+        status.className = '';
+        const body = new URLSearchParams(new FormData(form));
+        try {
+            const res = await fetch('api/login', {
+                method: 'POST',
+                headers: { 'Accept': 'application/json' },
+                body
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+                status.className = 'ok';
+                status.textContent = 'Signed in as ' + data.username + ' — redirecting…';
+                form.password.value = '';
+                window.location.href = 'landing.html';
+            } else {
+                status.className = 'err';
+                status.textContent = data.message || ('Login failed (' + res.status + ')');
+            }
+        } catch (e) {
+            status.className = 'err';
+            status.textContent = 'Network error: ' + e.message;
+        }
+    });
+</script>
+</body>
+</html>

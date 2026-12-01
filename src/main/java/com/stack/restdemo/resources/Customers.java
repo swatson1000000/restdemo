@@ -195,14 +195,14 @@ public class Customers {
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
                              + " (customer_id, first_name, last_name, address, age,"
-                             + "  previous_value, op, changed_by)"
+                             + "  previous_value, op, changed_by, username)"
                              + " SELECT customer_id,"
                              + "        COALESCE(?, first_name),"
                              + "        COALESCE(?, last_name),"
                              + "        COALESCE(?, address),"
                              + "        COALESCE(?, age),"
                              + "        " + SNAPSHOT_JSON + ","
-                             + "        'update', ?"
+                             + "        'update', ?, username"
                              + " FROM " + TABLE
                              + " WHERE is_current AND customer_id = ? AND first_name IS NOT NULL")) {
             ps.setString(1, body.firstName());
@@ -231,10 +231,10 @@ public class Customers {
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
                              + " (customer_id, first_name, last_name, address, age,"
-                             + "  previous_value, op, changed_by)"
+                             + "  previous_value, op, changed_by, username)"
                              + " SELECT customer_id, NULL, NULL, NULL, NULL,"
                              + "        " + SNAPSHOT_JSON + ","
-                             + "        'delete', ?"
+                             + "        'delete', ?, username"
                              + " FROM " + TABLE
                              + " WHERE is_current AND customer_id = ? AND first_name IS NOT NULL")) {
             ps.setString(1, currentUser());
@@ -255,13 +255,13 @@ public class Customers {
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
                              + " (customer_id, first_name, last_name, address, age,"
-                             + "  previous_value, op, changed_by)"
+                             + "  previous_value, op, changed_by, username)"
                              + " SELECT customer_id,"
                              + "        previous_value::jsonb->>'first_name',"
                              + "        previous_value::jsonb->>'last_name',"
                              + "        previous_value::jsonb->>'address',"
                              + "        (previous_value::jsonb->>'age')::integer,"
-                             + "        NULL, 'restore', ?"
+                             + "        NULL, 'restore', ?, username"
                              + " FROM " + TABLE
                              + " WHERE is_current AND customer_id = ? AND first_name IS NULL")) {
             ps.setString(1, currentUser());

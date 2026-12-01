@@ -39,7 +39,9 @@ public class CustomerSchema {
                         + "changed_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
                         + "is_current BOOLEAN NOT NULL DEFAULT FALSE, "
                         + "changed_by TEXT NOT NULL DEFAULT 'anonymous')",
+                "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS username TEXT",
                 "CREATE INDEX IF NOT EXISTS customer_customer_id_idx ON " + TABLE + " (customer_id)",
+                "CREATE INDEX IF NOT EXISTS customer_username_idx ON " + TABLE + " (username) WHERE is_current",
                 "CREATE OR REPLACE FUNCTION \"STEVE\".cust_make_current()"
                         + " RETURNS TRIGGER AS $$"
                         + " BEGIN"
@@ -50,7 +52,16 @@ public class CustomerSchema {
                         + "   RETURN NEW;"
                         + " END; $$ LANGUAGE plpgsql",
                 "CREATE OR REPLACE TRIGGER cust_make_current BEFORE INSERT ON " + TABLE
-                        + " FOR EACH ROW EXECUTE FUNCTION \"STEVE\".cust_make_current()"
+                        + " FOR EACH ROW EXECUTE FUNCTION \"STEVE\".cust_make_current()",
+                "DO $$ BEGIN"
+                        + "  IF NOT EXISTS (SELECT 1 FROM " + TABLE
+                        + "                   WHERE is_current AND username = 'Steve') THEN"
+                        + "    UPDATE " + TABLE + " SET username = 'Steve' WHERE id IN ("
+                        + "      SELECT id FROM " + TABLE
+                        + "        WHERE is_current AND first_name IS NOT NULL AND username IS NULL"
+                        + "        ORDER BY random() LIMIT 20);"
+                        + "  END IF;"
+                        + " END $$"
         };
         try (Connection c = ds.getConnection();
              Statement st = c.createStatement()) {

@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Customer Orders</title>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
+        header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
+                 display: flex; justify-content: space-between; align-items: baseline; }
+        header h1 { margin: 0; font-size: 1.25rem; }
+        header a { color: #2563eb; text-decoration: none; }
+        header a:hover { text-decoration: underline; }
+        main { padding: 1.5rem 2rem; }
+        table { border-collapse: collapse; width: 100%; max-width: 1100px; background: #fff;
+                border-radius: 6px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+        th, td { padding: 0.6rem 0.85rem; text-align: left; border-bottom: 1px solid #eef0f3; }
+        th { background: #f9fafb; font-weight: 600; font-size: 0.85rem;
+             text-transform: uppercase; letter-spacing: 0.03em; color: #555; }
+        tr:last-child td { border-bottom: 0; }
+        tr:hover td { background: #fafbfc; }
+        .count { color: #555; font-size: 0.9rem; margin-bottom: 0.5rem; }
+        .cancelled { color: #b91c1c; }
+        .status { color: #b91c1c; padding: 0.5rem 0; }
+        .muted { color: #999; }
+        a.qty { color: #2563eb; text-decoration: none; }
+        a.qty:hover { text-decoration: underline; }
+        a.qty[aria-disabled="true"] { color: #777; pointer-events: none; }
+        button.cancel { padding: 0.3rem 0.65rem; background: #fff; border: 1px solid #ddd;
+                        border-radius: 4px; color: #b91c1c; cursor: pointer; font-size: 0.85rem; }
+        button.cancel:hover:not(:disabled) { background: #fef2f2; border-color: #fecaca; }
+        button.cancel:disabled { color: #999; cursor: not-allowed; }
+        td.actions { text-align: right; }
+        .footer { max-width: 1100px; margin-top: 1.25rem; }
+        button.back { padding: 0.55rem 1rem; background: #2563eb; color: #fff; border: 0;
+                      border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
+        button.back:hover { background: #1d4ed8; }
+    </style>
+</head>
+<body>
+<header>
+    <h1 id="title">Orders</h1>
+    <a href="landing.html">&larr; Back to customers</a>
+</header>
+<main>
+    <div class="count" id="count"></div>
+    <div class="status" id="status"></div>
+    <table id="orders" hidden>
+        <thead>
+            <tr>
+                <th>Order ID</th><th>Item</th><th>Qty</th>
+                <th>Ordered</th><th>Shipped</th><th>Status</th><th></th>
+            </tr>
+        </thead>
+        <tbody></tbody>
+    </table>
+    <div class="footer">
+        <button class="back" type="button"
+                onclick="window.location.href='landing.html'">
+            &larr; Back to My Customers
+        </button>
+    </div>
+</main>
+<script>
+const params = new URLSearchParams(window.location.search);
+const customerId = params.get('customerId');
+
+const title  = document.getElementById('title');
+const status = document.getElementById('status');
+const table  = document.getElementById('orders');
+const tbody  = table.querySelector('tbody');
+const count  = document.getElementById('count');
+
+const esc = s => (s == null ? '' : String(s)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+const fmt = s => s ? s.replace('T', ' ').replace(/\.\d+Z$/, 'Z') : '';
+
+function renderRows(rows) {
+    count.textContent = rows.length + ' order' + (rows.length === 1 ? '' : 's');
+    tbody.innerHTML = rows.map(r => {
+        const locked     = r.cancelled || r.dateShipped;
+        const itemLabel  = r.itemName || ('Item #' + r.itemId + ' (deleted)');
+        const statusCell = r.cancelled
+            ? '<span class="cancelled">Cancelled</span>'
+            : (r.dateShipped ? 'Shipped' : 'Pending');
+        const qtyCell = locked
+            ? '<a class="qty" aria-disabled="true">' + esc(r.quantity) + '</a>'
+            : '<a class="qty" href="#" data-action="edit-qty" data-id="' + esc(r.orderId)
+              + '" data-qty="' + esc(r.quantity) + '">' + esc(r.quantity) + '</a>';
+        const cancelBtn = locked
+            ? '<button class="cancel" disabled>Cancel</button>'
+            : '<button class="cancel" data-action="cancel" data-id="' + esc(r.orderId)
+              + '">Cancel</button>';
+        return '<tr>'
+            + '<td>' + esc(r.orderId)         + '</td>'
+            + '<td>' + esc(itemLabel)         + '</td>'
+            + '<td>' + qtyCell                + '</td>'
+            + '<td>' + esc(fmt(r.dateOrdered))+ '</td>'
+            + '<td>' + (r.dateShipped ? esc(fmt(r.dateShipped))
+                                      : '<span class="muted">—</span>') + '</td>'
+            + '<td>' + statusCell             + '</td>'
+            + '<td class="actions">' + cancelBtn + '</td>'
+            + '</tr>';
+    }).join('');
+    table.hidden = false;
+}
+
+async function load() {
+    if (!customerId) { status.textContent = 'Missing customerId in URL.'; return; }
+    status.textContent = '';
+    let res;
+    try {
+        res = await fetch('api/me/customers/' + encodeURIComponent(customerId) + '/orders',
+            { headers: { 'Accept': 'application/json' } });
+    } catch (e) { status.textContent = 'Network error: ' + e.message; return; }
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    if (res.status === 404) {
+        status.textContent = 'Customer #' + customerId + ' is not one of yours.';
+        return;
+    }
+    if (!res.ok) { status.textContent = 'Failed to load orders (' + res.status + ')'; return; }
+    const customerName = res.headers.get('X-Customer-Name');
+    title.textContent = customerName ? ('Orders for ' + customerName)
+                                     : ('Orders for customer #' + customerId);
+    renderRows(await res.json());
+}
+
+async function editQuantity(orderId, currentQty) {
+    const input = window.prompt('New quantity for order #' + orderId + ':', currentQty);
+    if (input == null) return;
+    const n = parseInt(input, 10);
+    if (!Number.isInteger(n) || n < 1) {
+        alert('Quantity must be a positive integer.');
+        return;
+    }
+    const res = await fetch('api/me/orders/' + encodeURIComponent(orderId) + '/quantity', {
+        method: 'PUT',
+        headers: { 'Accept': 'application/json',
+                   'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ quantity: String(n) })
+    });
+    if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        alert(data.message || ('Update failed (' + res.status + ')'));
+        return;
+    }
+    load();
+}
+
+async function cancelOrder(orderId) {
+    if (!window.confirm('Cancel order #' + orderId + '?')) return;
+    const res = await fetch('api/me/orders/' + encodeURIComponent(orderId) + '/cancel', {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' }
+    });
+    if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        alert(data.message || ('Cancel failed (' + res.status + ')'));
+        return;
+    }
+    load();
+}
+
+tbody.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-action]');
+    if (!el) return;
+    if (el.getAttribute('aria-disabled') === 'true') return;
+    ev.preventDefault();
+    const id = el.getAttribute('data-id');
+    if (el.dataset.action === 'edit-qty') {
+        editQuantity(id, el.getAttribute('data-qty'));
+    } else if (el.dataset.action === 'cancel') {
+        cancelOrder(id);
+    }
+});
+
+load();
+</script>
+</body>
+</html>

@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>My Customers</title>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
+        header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
+                 display: flex; justify-content: space-between; align-items: baseline; }
+        header h1 { margin: 0; font-size: 1.25rem; }
+        header small { color: #555; }
+        main { padding: 1.5rem 2rem; }
+        table { border-collapse: collapse; width: 100%; max-width: 900px; background: #fff;
+                border-radius: 6px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+        th, td { padding: 0.6rem 0.85rem; text-align: left; border-bottom: 1px solid #eef0f3; }
+        th { background: #f9fafb; font-weight: 600; font-size: 0.85rem;
+             text-transform: uppercase; letter-spacing: 0.03em; color: #555; }
+        tr:last-child td { border-bottom: 0; }
+        tr:hover td { background: #fafbfc; }
+        #status { color: #b91c1c; padding: 0.5rem 0; }
+        .count { color: #555; font-size: 0.9rem; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>My Customers</h1>
+    <small id="who"></small>
+</header>
+<main>
+    <div class="count" id="count"></div>
+    <div id="status"></div>
+    <table id="customers" hidden>
+        <thead>
+            <tr>
+                <th>First name</th><th>Last name</th><th>Orders</th>
+            </tr>
+        </thead>
+        <tbody></tbody>
+    </table>
+</main>
+<script>
+(async () => {
+    const status = document.getElementById('status');
+    const table  = document.getElementById('customers');
+    const tbody  = table.querySelector('tbody');
+    const who    = document.getElementById('who');
+    const count  = document.getElementById('count');
+
+    let res;
+    try {
+        res = await fetch('api/me/customers', { headers: { 'Accept': 'application/json' } });
+    } catch (e) {
+        status.textContent = 'Network error: ' + e.message;
+        return;
+    }
+    if (res.status === 401) {
+        window.location.href = 'login.html';
+        return;
+    }
+    if (!res.ok) {
+        status.textContent = 'Failed to load customers (' + res.status + ')';
+        return;
+    }
+    const username = res.headers.get('X-Logged-In-As');
+    if (username) who.textContent = 'Signed in as ' + username;
+
+    const rows = await res.json();
+    count.textContent = rows.length + ' customer' + (rows.length === 1 ? '' : 's');
+
+    const esc = s => (s == null ? '' : String(s)
+        .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+    tbody.innerHTML = rows.map(r => {
+        const url = 'customer-orders.html?customerId=' + encodeURIComponent(r.customerId);
+        return '<tr>'
+            + '<td>' + esc(r.firstName) + '</td>'
+            + '<td>' + esc(r.lastName)  + '</td>'
+            + '<td><a href="' + url + '">View orders</a></td>'
+            + '</tr>';
+    }).join('');
+    table.hidden = false;
+})();
+</script>
+</body>
+</html>
