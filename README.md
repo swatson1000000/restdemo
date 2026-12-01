@@ -3,19 +3,25 @@
 A JAX-RS CRUD service backed by Postgres. Three REST resources:
 **inventory** (products) and **customer** (people) use an append-only
 history pattern; **orders** (linking customers to inventory items) is
-mutable with audit columns and state-transition endpoints. Deployed to
-GlassFish 8 on `hal9000:8080`; all data lives in schema `"STEVE"` on
-Postgres 17.
+mutable with audit columns and state-transition endpoints. A fourth
+table, **users**, drives a parallel form-based login flow and a small
+web UI. Deployed to GlassFish 8 on `hal9000:8080`; all data lives in
+schema `"STEVE"` on Postgres 17.
 
 Base URLs:
 
 - `http://hal9000:8080/restdemo/api/inventory`
 - `http://hal9000:8080/restdemo/api/customer`
 - `http://hal9000:8080/restdemo/api/orders`
+- `http://hal9000:8080/restdemo/api/login` and `/api/me/*` — session-backed
+- `http://hal9000:8080/restdemo/{login,landing,customer-orders}.html` — web UI
 
-All three require **BASIC auth** against GlassFish's file realm (role
-`inventory-user`). `/api/health` and `/openapi.json` stay open. See
-[Authentication](#authentication) below.
+The three CRUD APIs require **BASIC auth** against GlassFish's file realm
+(role `inventory-user`). `/api/health`, `/openapi.json`, the login
+endpoint, the `/api/me/*` session API, and the HTML pages stay open at
+the container level — `/api/me/*` does its own session-based auth
+check. See [Authentication](#authentication) and
+[Users and session login](#users-and-session-login) below.
 
 ## What's in the box
 
@@ -214,6 +220,7 @@ Table `"STEVE".customer`:
 | `changed_at`     | timestamptz  | server time of insert                                               |
 | `is_current`     | boolean      | TRUE on exactly one row per `customer_id`                           |
 | `changed_by`     | text         | authenticated username, same mechanism as inventory                 |
+| `username`       | text         | NULL by default; marks the `users.username` that owns this customer. Drives the session-backed `/api/me/customers` view. Carried forward on update/delete/restore so ownership survives versioning. Partial index on `(username) WHERE is_current`. |
 
 Trigger `cust_make_current` mirrors `inv_make_current`: on insert it
 assigns `customer_id := id` when NULL, flips any prior `is_current`
@@ -378,6 +385,113 @@ Same `{"message": "..."}` shape as the other resources:
 | 409    | `/update`, `/ship`, `/cancel` on an order in an incompatible state. Body carries a specific reason, e.g. `"Order 1 already shipped; cannot be shipped"` or `"Order 1 is cancelled; cannot be updated"`. |
 | 500    | Unmapped `SQLException`.                                                                                 |
 
+## Users and session login
+
+A fourth table plus a parallel auth flow. The three CRUD APIs still sit
+behind BASIC auth; the new endpoints under `/api/login` and `/api/me/*`
+authenticate via an `HttpSession` established by a form POST. They
+deliberately live outside the BASIC `<security-constraint>` blocks so a
+browser session can drive them without triggering a BASIC prompt.
+
+### Data model
+
+Table `"STEVE".users` (created by `UserSchema.java`):
+
+| column           | type         | notes                                              |
+|------------------|--------------|----------------------------------------------------|
+| `id`             | bigserial PK | row-level ordering                                 |
+| `user_id`        | bigint       | stable logical identity; trigger sets `user_id := id` on insert when NULL |
+| `username`       | text NOT NULL | login name                                        |
+| `password`       | text NOT NULL | MD5 hex digest of the cleartext password         |
+| `previous_value` | text         | audit column (same shape as inventory/customer)    |
+| `op`             | text         | `add` and friends — follows the inventory convention |
+| `changed_at`     | timestamptz  | NOT NULL DEFAULT `now()`                           |
+| `is_current`     | boolean      | NOT NULL DEFAULT `false`; TRUE on exactly one row per `user_id` |
+| `changed_by`     | text         | NOT NULL DEFAULT `'anonymous'`                     |
+
+- **Partial unique index** on `(username) WHERE is_current` — one live
+  user per login name.
+- **Trigger `users_make_current`** mirrors `inv_make_current` /
+  `cust_make_current`: fills in `user_id`, flips the prior current row
+  for the same `user_id` off, sets the new row current.
+- **Seed**: a single user `Steve` with `password = md5('chicag0')`
+  (`2c4ef3ea6ff6c0650a67b78b5873319c`) is inserted at schema init
+  unless a current `Steve` already exists.
+
+`CustomerSchema.java` also seeds 20 random current customers to `Steve`
+once (idempotent: wrapped in a PL/pgSQL `DO` block gated on
+`NOT EXISTS (… WHERE is_current AND username = 'Steve')`).
+
+### Login endpoint
+
+| Method | Path          | Request body                                     | 200 body                                     |
+|--------|---------------|--------------------------------------------------|----------------------------------------------|
+| POST   | `/api/login`  | `application/x-www-form-urlencoded`: `username`, `password` | `{"username": "...", "sessionKey": "..."}` |
+
+- Password is MD5'd and compared to the stored hash
+  (`password = md5(?)` style).
+- On success, any existing session is invalidated, a fresh
+  `HttpSession` is created, `username` is stored as a session
+  attribute, and the session id is returned as `sessionKey`. A
+  `JSESSIONID` cookie is set with `Path=/restdemo; HttpOnly`.
+- 400 if `username` or `password` is missing/blank.
+- 401 `{"message":"invalid username or password"}` on any mismatch.
+
+```sh
+curl -c cookies.txt -X POST \
+     -d 'username=Steve&password=chicag0' \
+     http://hal9000:8080/restdemo/api/login
+# {"username":"Steve","sessionKey":"<id>"}
+```
+
+### `/api/me/*` session-backed endpoints
+
+Every endpoint under `/api/me/*` reads the session's `username`
+attribute; a missing session → 401 `{"message":"not logged in"}`.
+These endpoints are **not** behind BASIC auth. They authenticate via
+the `JSESSIONID` cookie that `/api/login` sets, and they filter data
+down to what the logged-in user owns.
+
+| Method | Path                                           | Request body     | 200 body        | Notes                                                                 |
+|--------|------------------------------------------------|------------------|-----------------|-----------------------------------------------------------------------|
+| GET    | `/api/me/customers`                            | —                | `[MyCustomer]`  | The caller's customers. LEFT JOINs orders for a per-customer `orderCount`. Ordered by `last_name, first_name, customer_id`. `X-Logged-In-As` response header. |
+| GET    | `/api/me/customers/{customerId}/orders`        | —                | `[MyOrder]`     | Ownership-checked. LEFT JOINs `inventory` for `itemName` (NULL if the item has been deleted). `X-Customer-Name` response header carries `"<first> <last>"`. 404 if the customer is not the caller's. |
+| PUT    | `/api/me/orders/{orderId}/quantity`            | form: `quantity` | `Message`       | 400 if `quantity < 1`. Owner-gated; 404 if the order's customer is not yours, 409 if it is already shipped or cancelled. |
+| POST   | `/api/me/orders/{orderId}/ship`                | —                | `Message`       | Flips `date_shipped = now()`. Owner-gated; 404 / 409 as above.        |
+| POST   | `/api/me/orders/{orderId}/cancel`              | —                | `Message`       | Flips `cancelled = TRUE`. Owner-gated; 404 / 409 as above.            |
+| POST   | `/api/me/orders/{orderId}/uncancel`            | —                | `Message`       | Flips `cancelled = FALSE`. Owner-gated; 404 if not yours, 409 `"order N is not cancelled"` if the order is already pending or shipped. |
+
+Response shapes:
+
+```json
+MyCustomer  { "customerId": 4, "firstName": "Richard", "lastName": "Taylor",
+              "orderCount": 3 }
+MyOrder     { "orderId": 12, "itemId": 138, "itemName": "2x6x8 SPF",
+              "quantity": 7,
+              "dateOrdered": "2026-11-21T02:51:04Z",
+              "dateShipped": "2026-11-24T02:51:04Z",
+              "cancelled": false }
+```
+
+- `itemName` is `null` when the referenced inventory item has been
+  deleted (no current, non-NULL `product` row).
+- Mutations all use a single ownership-gated SQL `UPDATE` with a
+  subquery `WHERE customer_id IN (SELECT ... WHERE username = ?)`. On
+  zero rows updated a follow-up query distinguishes 404 (not owned /
+  not found) from 409 (wrong state).
+
+### Web UI
+
+Three static pages served from the WAR root; all outside the BASIC
+constraints. Each one redirects to `login.html` on a 401 from
+`/api/me/*`.
+
+| URL                                                  | Purpose                                                              |
+|------------------------------------------------------|----------------------------------------------------------------------|
+| `http://hal9000:8080/restdemo/login.html`            | UserName / Password form. POSTs form-encoded to `/api/login`. Redirects to `landing.html` on success. |
+| `http://hal9000:8080/restdemo/landing.html`          | Session user's customer list. Single **Name** column in `Lastname, Firstname` format plus an **Orders** cell: `View orders (N)` when `orderCount > 0`, otherwise a muted `No orders`. |
+| `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. Bottom **← Back to My Customers** button. |
+
 ## Deployment
 
 - GlassFish 8 at `/usr/local/glassfish8` (domain `domain1`). Systemd
@@ -407,8 +521,12 @@ files:
   `@Context SecurityContext` and write `getUserPrincipal().getName()`
   into `changed_by` on every write.
 
-Open endpoints (no constraint): `/api/health` and `/openapi.json`. Add
-further constraints by extending the `<security-constraint>` blocks.
+Open endpoints (no constraint): `/api/health`, `/openapi.json`,
+`/api/login`, everything under `/api/me/*`, and the three HTML pages.
+The `/api/me/*` endpoints perform their own session-based auth check
+in-code (reject on missing `HttpSession` attribute `username`); see
+[Users and session login](#users-and-session-login). Add further
+BASIC-auth gates by extending the `<security-constraint>` blocks.
 
 ### Managing users
 
