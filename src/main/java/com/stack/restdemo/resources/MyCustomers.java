@@ -61,18 +61,24 @@ public class MyCustomers {
     public Response myCustomers() throws SQLException {
         String username = sessionUser();
         if (username == null) return unauthorized();
-        List<Customer> items = new ArrayList<>();
+        List<MyCustomer> items = new ArrayList<>();
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
-                     "SELECT customer_id, first_name, last_name, address, age FROM " + CUSTOMER
-                             + " WHERE is_current AND first_name IS NOT NULL AND username = ?"
-                             + " ORDER BY customer_id")) {
+                     "SELECT c.customer_id, c.first_name, c.last_name,"
+                             + "       COUNT(o.id) AS order_count"
+                             + " FROM " + CUSTOMER + " c"
+                             + " LEFT JOIN " + ORDERS + " o ON o.customer_id = c.customer_id"
+                             + " WHERE c.is_current AND c.first_name IS NOT NULL AND c.username = ?"
+                             + " GROUP BY c.customer_id, c.first_name, c.last_name"
+                             + " ORDER BY c.last_name, c.first_name, c.customer_id")) {
             ps.setString(1, username);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    items.add(new Customer(
-                            rs.getLong(1), rs.getString(2), rs.getString(3),
-                            rs.getString(4), (Integer) rs.getObject(5)));
+                    items.add(new MyCustomer(
+                            rs.getLong("customer_id"),
+                            rs.getString("first_name"),
+                            rs.getString("last_name"),
+                            rs.getInt("order_count")));
                 }
             }
         }
@@ -179,6 +185,70 @@ public class MyCustomers {
                 return Response.ok(new Message("Order " + orderId + " cancelled")).build();
             }
             return orderConflictOrNotFound(c, username, orderId, "cancelled");
+        }
+    }
+
+    @POST
+    @Path("orders/{orderId}/uncancel")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response uncancelOrder(@PathParam("orderId") long orderId) throws SQLException {
+        String username = sessionUser();
+        if (username == null) return unauthorized();
+        try (Connection c = ds.getConnection()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE " + ORDERS + " SET cancelled = FALSE, changed_by = ?"
+                            + " WHERE id = ? AND cancelled"
+                            + "   AND customer_id IN ("
+                            + "     SELECT customer_id FROM " + CUSTOMER
+                            + "     WHERE is_current AND first_name IS NOT NULL AND username = ?)")) {
+                ps.setString(1, username);
+                ps.setLong(2, orderId);
+                ps.setString(3, username);
+                if (ps.executeUpdate() > 0) {
+                    return Response.ok(new Message("Order " + orderId + " uncancelled")).build();
+                }
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT cancelled FROM " + ORDERS
+                            + " WHERE id = ? AND customer_id IN ("
+                            + "   SELECT customer_id FROM " + CUSTOMER
+                            + "   WHERE is_current AND first_name IS NOT NULL AND username = ?)")) {
+                ps.setLong(1, orderId);
+                ps.setString(2, username);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Response.status(Response.Status.NOT_FOUND)
+                                .entity(new Message("order " + orderId
+                                        + " not found for " + username)).build();
+                    }
+                    return Response.status(Response.Status.CONFLICT)
+                            .entity(new Message("order " + orderId
+                                    + " is not cancelled")).build();
+                }
+            }
+        }
+    }
+
+    @POST
+    @Path("orders/{orderId}/ship")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response shipOrder(@PathParam("orderId") long orderId) throws SQLException {
+        String username = sessionUser();
+        if (username == null) return unauthorized();
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE " + ORDERS + " SET date_shipped = now(), changed_by = ?"
+                             + " WHERE id = ? AND date_shipped IS NULL AND NOT cancelled"
+                             + "   AND customer_id IN ("
+                             + "     SELECT customer_id FROM " + CUSTOMER
+                             + "     WHERE is_current AND first_name IS NOT NULL AND username = ?)")) {
+            ps.setString(1, username);
+            ps.setLong(2, orderId);
+            ps.setString(3, username);
+            if (ps.executeUpdate() > 0) {
+                return Response.ok(new Message("Order " + orderId + " shipped")).build();
+            }
+            return orderConflictOrNotFound(c, username, orderId, "shipped");
         }
     }
 

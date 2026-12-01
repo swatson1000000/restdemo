@@ -29,7 +29,14 @@
                         border-radius: 4px; color: #b91c1c; cursor: pointer; font-size: 0.85rem; }
         button.cancel:hover:not(:disabled) { background: #fef2f2; border-color: #fecaca; }
         button.cancel:disabled { color: #999; cursor: not-allowed; }
-        td.actions { text-align: right; }
+        button.ship { padding: 0.3rem 0.65rem; background: #fff; border: 1px solid #ddd;
+                      border-radius: 4px; color: #15803d; cursor: pointer; font-size: 0.85rem;
+                      margin-right: 0.35rem; }
+        button.ship:hover:not(:disabled) { background: #f0fdf4; border-color: #bbf7d0; }
+        button.uncancel { padding: 0.3rem 0.65rem; background: #fff; border: 1px solid #ddd;
+                          border-radius: 4px; color: #1d4ed8; cursor: pointer; font-size: 0.85rem; }
+        button.uncancel:hover { background: #eff6ff; border-color: #bfdbfe; }
+        td.actions { text-align: right; white-space: nowrap; }
         .footer { max-width: 1100px; margin-top: 1.25rem; }
         button.back { padding: 0.55rem 1rem; background: #2563eb; color: #fff; border: 0;
                       border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
@@ -86,10 +93,19 @@ function renderRows(rows) {
             ? '<a class="qty" aria-disabled="true">' + esc(r.quantity) + '</a>'
             : '<a class="qty" href="#" data-action="edit-qty" data-id="' + esc(r.orderId)
               + '" data-qty="' + esc(r.quantity) + '">' + esc(r.quantity) + '</a>';
-        const cancelBtn = locked
-            ? '<button class="cancel" disabled>Cancel</button>'
-            : '<button class="cancel" data-action="cancel" data-id="' + esc(r.orderId)
-              + '">Cancel</button>';
+        let actions;
+        if (r.cancelled) {
+            actions = '<button class="uncancel" data-action="uncancel" data-id="'
+                      + esc(r.orderId) + '">Uncancel</button>';
+        } else if (r.dateShipped) {
+            actions = '<button class="cancel" disabled>Cancel</button>';
+        } else {
+            actions =
+                '<button class="ship" data-action="ship" data-id="' + esc(r.orderId)
+                + '">Ship</button>'
+                + '<button class="cancel" data-action="cancel" data-id="' + esc(r.orderId)
+                + '">Cancel</button>';
+        }
         return '<tr>'
             + '<td>' + esc(r.orderId)         + '</td>'
             + '<td>' + esc(itemLabel)         + '</td>'
@@ -98,7 +114,7 @@ function renderRows(rows) {
             + '<td>' + (r.dateShipped ? esc(fmt(r.dateShipped))
                                       : '<span class="muted">—</span>') + '</td>'
             + '<td>' + statusCell             + '</td>'
-            + '<td class="actions">' + cancelBtn + '</td>'
+            + '<td class="actions">' + actions + '</td>'
             + '</tr>';
     }).join('');
     table.hidden = false;
@@ -160,6 +176,34 @@ async function cancelOrder(orderId) {
     load();
 }
 
+async function shipOrder(orderId) {
+    if (!window.confirm('Ship order #' + orderId + '?')) return;
+    const res = await fetch('api/me/orders/' + encodeURIComponent(orderId) + '/ship', {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' }
+    });
+    if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        alert(data.message || ('Ship failed (' + res.status + ')'));
+        return;
+    }
+    load();
+}
+
+async function uncancelOrder(orderId) {
+    if (!window.confirm('Uncancel order #' + orderId + '?')) return;
+    const res = await fetch('api/me/orders/' + encodeURIComponent(orderId) + '/uncancel', {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' }
+    });
+    if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        alert(data.message || ('Uncancel failed (' + res.status + ')'));
+        return;
+    }
+    load();
+}
+
 tbody.addEventListener('click', (ev) => {
     const el = ev.target.closest('[data-action]');
     if (!el) return;
@@ -170,6 +214,10 @@ tbody.addEventListener('click', (ev) => {
         editQuantity(id, el.getAttribute('data-qty'));
     } else if (el.dataset.action === 'cancel') {
         cancelOrder(id);
+    } else if (el.dataset.action === 'ship') {
+        shipOrder(id);
+    } else if (el.dataset.action === 'uncancel') {
+        uncancelOrder(id);
     }
 });
 

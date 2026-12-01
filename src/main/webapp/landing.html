@@ -19,6 +19,7 @@
         tr:hover td { background: #fafbfc; }
         #status { color: #b91c1c; padding: 0.5rem 0; }
         .count { color: #555; font-size: 0.9rem; }
+        .muted { color: #999; }
     </style>
 </head>
 <body>
@@ -32,7 +33,7 @@
     <table id="customers" hidden>
         <thead>
             <tr>
-                <th>First name</th><th>Last name</th><th>Orders</th>
+                <th>Name</th><th>Orders</th>
             </tr>
         </thead>
         <tbody></tbody>
@@ -70,11 +71,14 @@
     const esc = s => (s == null ? '' : String(s)
         .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
     tbody.innerHTML = rows.map(r => {
-        const url = 'customer-orders.html?customerId=' + encodeURIComponent(r.customerId);
+        const ordersCell = r.orderCount > 0
+            ? '<a href="customer-orders.html?customerId='
+              + encodeURIComponent(r.customerId) + '">View orders ('
+              + r.orderCount + ')</a>'
+            : '<span class="muted">No orders</span>';
         return '<tr>'
-            + '<td>' + esc(r.firstName) + '</td>'
-            + '<td>' + esc(r.lastName)  + '</td>'
-            + '<td><a href="' + url + '">View orders</a></td>'
+            + '<td>' + esc(r.lastName) + ', ' + esc(r.firstName) + '</td>'
+            + '<td>' + ordersCell      + '</td>'
             + '</tr>';
     }).join('');
     table.hidden = false;
