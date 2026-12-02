@@ -37,10 +37,14 @@
                           border-radius: 4px; color: #1d4ed8; cursor: pointer; font-size: 0.85rem; }
         button.uncancel:hover { background: #eff6ff; border-color: #bfdbfe; }
         td.actions { text-align: right; white-space: nowrap; }
-        .footer { max-width: 1100px; margin-top: 1.25rem; }
+        .footer { max-width: 1100px; margin-top: 1.25rem; display: flex; gap: 0.75rem; }
         button.back { padding: 0.55rem 1rem; background: #2563eb; color: #fff; border: 0;
                       border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
         button.back:hover { background: #1d4ed8; }
+        button.toggle { padding: 0.55rem 1rem; background: #fff; color: #2563eb;
+                        border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.95rem;
+                        cursor: pointer; }
+        button.toggle:hover { background: #eff6ff; border-color: #bfdbfe; }
     </style>
 </head>
 <body>
@@ -65,6 +69,7 @@
                 onclick="window.location.href='landing.html'">
             &larr; Back to My Customers
         </button>
+        <button class="toggle" type="button" id="toggle" hidden>Show all orders</button>
     </div>
 </main>
 <script>
@@ -76,13 +81,28 @@ const status = document.getElementById('status');
 const table  = document.getElementById('orders');
 const tbody  = table.querySelector('tbody');
 const count  = document.getElementById('count');
+const toggle = document.getElementById('toggle');
+
+let allOrders = [];
+let showAll = false;
+
+const isPending = r => !r.cancelled && !r.dateShipped;
 
 const esc = s => (s == null ? '' : String(s)
     .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
 const fmt = s => s ? s.replace('T', ' ').replace(/\.\d+Z$/, 'Z') : '';
 
-function renderRows(rows) {
-    count.textContent = rows.length + ' order' + (rows.length === 1 ? '' : 's');
+function render() {
+    const rows = showAll ? allOrders : allOrders.filter(isPending);
+    const pending = allOrders.filter(isPending).length;
+    const hidden = allOrders.length - pending;
+    count.textContent = showAll
+        ? (rows.length + ' order' + (rows.length === 1 ? '' : 's'))
+        : (pending + ' pending' + (hidden > 0 ? (' (' + hidden + ' cancelled or shipped)') : ''));
+    toggle.hidden = allOrders.length === 0 || hidden === 0;
+    toggle.textContent = showAll
+        ? 'Show pending only'
+        : 'Show all orders (' + hidden + ' cancelled or shipped)';
     tbody.innerHTML = rows.map(r => {
         const locked     = r.cancelled || r.dateShipped;
         const itemLabel  = r.itemName || ('Item #' + r.itemId + ' (deleted)');
@@ -137,8 +157,11 @@ async function load() {
     const customerName = res.headers.get('X-Customer-Name');
     title.textContent = customerName ? ('Orders for ' + customerName)
                                      : ('Orders for customer #' + customerId);
-    renderRows(await res.json());
+    allOrders = await res.json();
+    render();
 }
+
+toggle.addEventListener('click', () => { showAll = !showAll; render(); });
 
 async function editQuantity(orderId, currentQty) {
     const input = window.prompt('New quantity for order #' + orderId + ':', currentQty);

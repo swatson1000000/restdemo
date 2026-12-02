@@ -13,7 +13,7 @@ Base URLs:
 - `http://hal9000:8080/restdemo/api/inventory`
 - `http://hal9000:8080/restdemo/api/customer`
 - `http://hal9000:8080/restdemo/api/orders`
-- `http://hal9000:8080/restdemo/api/login` and `/api/me/*` — session-backed
+- `http://hal9000:8080/restdemo/api/login`, `/api/logout`, and `/api/me/*` — session-backed
 - `http://hal9000:8080/restdemo/{login,landing,customer-orders,new-order}.html` — web UI
 
 The three CRUD APIs require **BASIC auth** against GlassFish's file realm
@@ -446,6 +446,18 @@ curl -c cookies.txt -X POST \
 # {"username":"Steve","sessionKey":"<id>"}
 ```
 
+### Logout endpoint
+
+| Method | Path          | Request body | 200 body                   |
+|--------|---------------|--------------|----------------------------|
+| POST   | `/api/logout` | —            | `{"message":"logged out"}` |
+
+Invalidates the current `HttpSession` (if any) and returns 200. Idempotent:
+calling it without a session still returns 200. The `JSESSIONID` cookie
+remains in the browser but points at a now-invalidated session, so the
+next `/api/me/*` request returns 401 and `SessionAuthFilter` will
+redirect any attempt to reach the gated HTML pages back to `login.html`.
+
 ### `/api/me/*` session-backed endpoints
 
 Every endpoint under `/api/me/*` reads the session's `username`
@@ -456,7 +468,7 @@ down to what the logged-in user owns.
 
 | Method | Path                                           | Request body     | 200 body        | Notes                                                                 |
 |--------|------------------------------------------------|------------------|-----------------|-----------------------------------------------------------------------|
-| GET    | `/api/me/customers`                            | —                | `[MyCustomer]`  | The caller's customers. LEFT JOINs orders for a per-customer `orderCount`. Ordered by `last_name, first_name, customer_id`. `X-Logged-In-As` response header. |
+| GET    | `/api/me/customers`                            | —                | `[MyCustomer]`  | The caller's customers. LEFT JOINs orders for per-customer `orderCount`, `pendingCount`, `shippedCount`, and `cancelledCount` (computed with `COUNT(...) FILTER (...)`; the three filtered counts partition `orderCount`). Ordered by `last_name, first_name, customer_id`. `X-Logged-In-As` response header. |
 | GET    | `/api/me/customers/{customerId}/orders`        | —                | `[MyOrder]`     | Ownership-checked. LEFT JOINs `inventory` for `itemName` (NULL if the item has been deleted). `X-Customer-Name` response header carries `"<first> <last>"`. 404 if the customer is not the caller's. |
 | GET    | `/api/me/items`                                | —                | `[MyItem]`      | All current, non-deleted inventory rows, ordered by `product`. Used by the `new-order.html` picker. |
 | POST   | `/api/me/customers/{customerId}/orders`        | form: `itemId`, `quantity` | `Message` | Owner-gated order create. 400 if `itemId`/`quantity < 1` or the item does not exist; 404 if the customer is not yours. `changed_by` = session username. Response is `Message` carrying the new order id (`"Order N created"`). |
@@ -469,7 +481,8 @@ Response shapes:
 
 ```json
 MyCustomer    { "customerId": 4, "firstName": "Richard", "lastName": "Taylor",
-                "orderCount": 3 }
+                "orderCount": 3, "pendingCount": 2, "shippedCount": 1,
+                "cancelledCount": 0 }
 MyOrder       { "orderId": 12, "itemId": 138, "itemName": "2x6x8 SPF",
                 "quantity": 7,
                 "dateOrdered": "2026-11-21T02:51:04Z",
@@ -510,8 +523,8 @@ covers the case where the session expires mid-page.
 | URL                                                  | Purpose                                                              |
 |------------------------------------------------------|----------------------------------------------------------------------|
 | `http://hal9000:8080/restdemo/login.html`            | UserName / Password form. POSTs form-encoded to `/api/login`. Redirects to `landing.html` on success. |
-| `http://hal9000:8080/restdemo/landing.html`          | Session user's customer list. Columns: **Name** in `Lastname, Firstname` format; **Orders** — `View orders (N)` when `orderCount > 0`, otherwise a muted `No orders`; **Actions** — a per-row **New order** button linking to `new-order.html?customerId=X`. |
-| `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. **Ship** confirms, calls `/api/me/orders/{id}/ship`; on a 409 `ShipConflict` with `available > 0` prompts "Only N in inventory (ordered M). Ship N instead?" and retries with `?shipQuantity=N`; on `available == 0` alerts "Cannot ship… none in inventory." Bottom **← Back to My Customers** button. |
+| `http://hal9000:8080/restdemo/landing.html`          | Session user's customer list. Just above the table: three client-side checkboxes — **pending orders**, **shipped orders**, and **cancelled orders**, all checked by default. Checkbox state is persisted in `localStorage` under the key `landing.filters` (JSON `{pending,shipped,cancelled}`) so the choice survives navigation to `customer-orders.html` / `new-order.html` and back, and across tab reloads. The logout button clears `landing.filters` before redirecting, so a subsequent login starts fresh. Every customer stays visible regardless of checkbox state. The checkboxes do two things: (1) toggle which count fragment appears in each row's Orders cell — each of `N pending`, `M shipped`, `K cancelled` is included only when its checkbox is checked AND its count is `> 0` (so zero-count fragments never render, and a customer with only shipped orders reads `View orders — 3 shipped`); when nothing qualifies, the cell shows just the `View orders` link (or `No orders` for `orderCount == 0`); (2) rows that match any checked box — i.e. `(pending checked AND pendingCount > 0) OR (shipped checked AND shippedCount > 0) OR (cancelled checked AND cancelledCount > 0)` — get a yellow background (`#fef9c3`, hover `#fef08a`) to call them out. Columns: **Name** in `Lastname, Firstname` format; **Orders** — a `View orders` link to `customer-orders.html?customerId=X` followed by `— P pending, S shipped, K cancelled` where each fragment is included only when its checkbox is checked AND its count is `> 0`; a customer with `orderCount == 0` shows a muted `No orders`; **Actions** — a per-row **New order** button linking to `new-order.html?customerId=X`. Bottom **Log out** button POSTs to `/api/logout` and navigates to `login.html` (navigates even if the POST fails, so a broken network still gets the user out). |
+| `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. **Ship** confirms, calls `/api/me/orders/{id}/ship`; on a 409 `ShipConflict` with `available > 0` prompts "Only N in inventory (ordered M). Ship N instead?" and retries with `?shipQuantity=N`; on `available == 0` alerts "Cannot ship… none in inventory." Defaults to **pending only**; the full result set is kept client-side and re-rendered. Count line reads `N pending (M cancelled or shipped)` — the "M" count is all non-pending rows (shipped + cancelled). Bottom row: **← Back to My Customers** and a toggle button — **Show all orders (M cancelled or shipped)** (reveals shipped + cancelled rows) which flips to **Show pending only** when expanded. The toggle hides itself when there are no non-pending rows to reveal. |
 | `http://hal9000:8080/restdemo/new-order.html`        | `?customerId=X`. Title is driven by `X-Customer-Name`. Item `<select>` populated from `/api/me/items` (`product ($price, N in stock)`), quantity input capped at the selected item's current stock (`<input max=N>`, re-synced on every dropdown change; stale values clamp down), **Create order** submit (disabled with "Selected item is out of stock." when stock is 0), and a **← Back to My Customers** button. The `/api/me/items` fetch uses `cache: 'no-store'` so each landing re-reads current stock. On success, redirects back to `landing.html`. The cap is UI-only — `/api/me/customers/{customerId}/orders` does not reject `quantity > stock`. |
 
 ## Deployment
@@ -544,7 +557,8 @@ files:
   into `changed_by` on every write.
 
 Open endpoints (no constraint): `/api/health`, `/openapi.json`,
-`/api/login`, everything under `/api/me/*`, and the three HTML pages.
+`/api/login`, `/api/logout`, everything under `/api/me/*`, and the three
+HTML pages.
 The `/api/me/*` endpoints perform their own session-based auth check
 in-code (reject on missing `HttpSession` attribute `username`); see
 [Users and session login](#users-and-session-login). Add further

@@ -66,7 +66,12 @@ public class MyCustomers {
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "SELECT c.customer_id, c.first_name, c.last_name,"
-                             + "       COUNT(o.id) AS order_count"
+                             + "       COUNT(o.id) AS order_count,"
+                             + "       COUNT(o.id) FILTER (WHERE o.date_shipped IS NULL"
+                             + "                             AND NOT o.cancelled) AS pending_count,"
+                             + "       COUNT(o.id) FILTER (WHERE o.date_shipped IS NOT NULL"
+                             + "                             AND NOT o.cancelled) AS shipped_count,"
+                             + "       COUNT(o.id) FILTER (WHERE o.cancelled) AS cancelled_count"
                              + " FROM " + CUSTOMER + " c"
                              + " LEFT JOIN " + ORDERS + " o ON o.customer_id = c.customer_id"
                              + " WHERE c.is_current AND c.first_name IS NOT NULL AND c.username = ?"
@@ -79,7 +84,10 @@ public class MyCustomers {
                             rs.getLong("customer_id"),
                             rs.getString("first_name"),
                             rs.getString("last_name"),
-                            rs.getInt("order_count")));
+                            rs.getInt("order_count"),
+                            rs.getInt("pending_count"),
+                            rs.getInt("shipped_count"),
+                            rs.getInt("cancelled_count")));
                 }
             }
         }
