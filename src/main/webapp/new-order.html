@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>New Order</title>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
+        header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
+                 display: flex; justify-content: space-between; align-items: baseline; }
+        header h1 { margin: 0; font-size: 1.25rem; }
+        header a { color: #2563eb; text-decoration: none; }
+        header a:hover { text-decoration: underline; }
+        main { padding: 1.5rem 2rem; }
+        .card { background: #fff; padding: 1.5rem; border-radius: 6px; max-width: 560px;
+                box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+        label { display: block; margin-top: 1rem; font-size: 0.9rem; color: #333; }
+        select, input[type=number] { width: 100%; padding: 0.55rem 0.7rem; font-size: 1rem;
+                                     border: 1px solid #d1d5db; border-radius: 4px; margin-top: 0.3rem;
+                                     box-sizing: border-box; }
+        .actions { margin-top: 1.5rem; display: flex; gap: 0.75rem; }
+        button.submit { padding: 0.55rem 1rem; background: #15803d; color: #fff; border: 0;
+                        border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
+        button.submit:hover:not(:disabled) { background: #166534; }
+        button.submit:disabled { background: #9ca3af; cursor: not-allowed; }
+        button.back { padding: 0.55rem 1rem; background: #fff; color: #2563eb; border: 1px solid #d1d5db;
+                      border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
+        button.back:hover { background: #eff6ff; border-color: #bfdbfe; }
+        .status { padding: 0.5rem 0; color: #b91c1c; min-height: 1.2em; }
+    </style>
+</head>
+<body>
+<header>
+    <h1 id="title">New order</h1>
+    <a href="landing.html">&larr; Back to customers</a>
+</header>
+<main>
+    <div class="status" id="status"></div>
+    <form class="card" id="form" hidden>
+        <label>Item
+            <select id="itemId" required></select>
+        </label>
+        <label>Quantity
+            <input type="number" id="quantity" min="1" step="1" value="1" required>
+        </label>
+        <div class="actions">
+            <button type="submit" class="submit">Create order</button>
+            <button type="button" class="back"
+                    onclick="window.location.href='landing.html'">
+                &larr; Back to My Customers
+            </button>
+        </div>
+    </form>
+</main>
+<script>
+const params = new URLSearchParams(window.location.search);
+const customerId = params.get('customerId');
+
+const title  = document.getElementById('title');
+const status = document.getElementById('status');
+const form   = document.getElementById('form');
+const itemSel = document.getElementById('itemId');
+const qtyInp  = document.getElementById('quantity');
+
+const esc = s => (s == null ? '' : String(s)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+
+async function init() {
+    if (!customerId) { status.textContent = 'Missing customerId in URL.'; return; }
+
+    // Ownership check + customer name lookup via the existing orders endpoint.
+    let res;
+    try {
+        res = await fetch('api/me/customers/' + encodeURIComponent(customerId) + '/orders',
+            { headers: { 'Accept': 'application/json' } });
+    } catch (e) { status.textContent = 'Network error: ' + e.message; return; }
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    if (res.status === 404) {
+        status.textContent = 'Customer #' + customerId + ' is not one of yours.';
+        return;
+    }
+    if (!res.ok) { status.textContent = 'Failed to load customer (' + res.status + ')'; return; }
+    const customerName = res.headers.get('X-Customer-Name');
+    title.textContent = customerName ? ('New order for ' + customerName)
+                                     : ('New order for customer #' + customerId);
+
+    let itemsRes;
+    try {
+        itemsRes = await fetch('api/me/items',
+            { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
+    } catch (e) { status.textContent = 'Network error loading items: ' + e.message; return; }
+    if (itemsRes.status === 401) { window.location.href = 'login.html'; return; }
+    if (!itemsRes.ok) {
+        status.textContent = 'Failed to load items (' + itemsRes.status + ')';
+        return;
+    }
+    const items = await itemsRes.json();
+    if (items.length === 0) {
+        status.textContent = 'No inventory items available.';
+        return;
+    }
+    stockById = new Map(items.map(it => [String(it.itemId), it.quantity]));
+    itemSel.innerHTML = items.map(it =>
+        '<option value="' + esc(it.itemId) + '">'
+        + esc(it.product) + ' ($' + esc(it.price) + ', ' + esc(it.quantity) + ' in stock)'
+        + '</option>').join('');
+    syncQtyToItem();
+    form.hidden = false;
+}
+
+let stockById = new Map();
+
+function syncQtyToItem() {
+    const stock = stockById.get(itemSel.value) ?? 0;
+    qtyInp.max = stock;
+    if (Number(qtyInp.value) > stock) qtyInp.value = stock > 0 ? stock : 1;
+    const btn = form.querySelector('button.submit');
+    if (stock < 1) {
+        btn.disabled = true;
+        status.textContent = 'Selected item is out of stock.';
+    } else {
+        btn.disabled = false;
+        if (status.textContent === 'Selected item is out of stock.') status.textContent = '';
+    }
+}
+
+itemSel.addEventListener('change', syncQtyToItem);
+
+form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    status.textContent = '';
+    const btn = form.querySelector('button.submit');
+    btn.disabled = true;
+    const res = await fetch('api/me/customers/' + encodeURIComponent(customerId) + '/orders', {
+        method: 'POST',
+        headers: { 'Accept': 'application/json',
+                   'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+            itemId:   itemSel.value,
+            quantity: qtyInp.value
+        })
+    });
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        status.textContent = data.message || ('Create failed (' + res.status + ')');
+        btn.disabled = false;
+        return;
+    }
+    window.location.href = 'landing.html';
+});
+
+init();
+</script>
+</body>
+</html>

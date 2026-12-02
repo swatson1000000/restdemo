@@ -20,6 +20,7 @@ import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
@@ -135,6 +136,90 @@ public class MyCustomers {
         }
     }
 
+    @GET
+    @Path("items")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response myItems() throws SQLException {
+        String username = sessionUser();
+        if (username == null) return unauthorized();
+        List<MyItem> items = new ArrayList<>();
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT item_id, product, quantity, price FROM " + INVENTORY
+                             + " WHERE is_current AND product IS NOT NULL"
+                             + " ORDER BY product");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                items.add(new MyItem(
+                        rs.getLong("item_id"),
+                        rs.getString("product"),
+                        rs.getInt("quantity"),
+                        rs.getBigDecimal("price")));
+            }
+        }
+        return Response.ok(items).build();
+    }
+
+    @POST
+    @Path("customers/{customerId}/orders")
+    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response createOrder(@PathParam("customerId") long customerId,
+                                @FormParam("itemId") Long itemId,
+                                @FormParam("quantity") Integer quantity) throws SQLException {
+        String username = sessionUser();
+        if (username == null) return unauthorized();
+        if (itemId == null || itemId < 1) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new Message("itemId must be >= 1")).build();
+        }
+        if (quantity == null || quantity < 1) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new Message("quantity must be >= 1")).build();
+        }
+        try (Connection c = ds.getConnection()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT 1 FROM " + CUSTOMER
+                            + " WHERE is_current AND first_name IS NOT NULL"
+                            + "   AND customer_id = ? AND username = ?")) {
+                ps.setLong(1, customerId);
+                ps.setString(2, username);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Response.status(Response.Status.NOT_FOUND)
+                                .entity(new Message("customer " + customerId
+                                        + " not owned by " + username)).build();
+                    }
+                }
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT 1 FROM " + INVENTORY
+                            + " WHERE is_current AND product IS NOT NULL AND item_id = ?")) {
+                ps.setLong(1, itemId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Response.status(Response.Status.BAD_REQUEST)
+                                .entity(new Message("item " + itemId + " does not exist")).build();
+                    }
+                }
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "INSERT INTO " + ORDERS
+                            + " (customer_id, item_id, quantity, changed_by)"
+                            + " VALUES (?, ?, ?, ?) RETURNING id")) {
+                ps.setLong(1, customerId);
+                ps.setLong(2, itemId);
+                ps.setInt(3, quantity);
+                ps.setString(4, username);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    long orderId = rs.getLong(1);
+                    return Response.ok(new Message("Order " + orderId + " created")).build();
+                }
+            }
+        }
+    }
+
     @PUT
     @Path("orders/{orderId}/quantity")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
@@ -229,26 +314,156 @@ public class MyCustomers {
         }
     }
 
+    public record ShipConflict(String message, int available, int ordered) {}
+
     @POST
     @Path("orders/{orderId}/ship")
     @Produces(MediaType.APPLICATION_JSON)
-    public Response shipOrder(@PathParam("orderId") long orderId) throws SQLException {
+    public Response shipOrder(@PathParam("orderId") long orderId,
+                              @QueryParam("shipQuantity") Integer shipQuantity) throws SQLException {
         String username = sessionUser();
         if (username == null) return unauthorized();
-        try (Connection c = ds.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "UPDATE " + ORDERS + " SET date_shipped = now(), changed_by = ?"
-                             + " WHERE id = ? AND date_shipped IS NULL AND NOT cancelled"
-                             + "   AND customer_id IN ("
-                             + "     SELECT customer_id FROM " + CUSTOMER
-                             + "     WHERE is_current AND first_name IS NOT NULL AND username = ?)")) {
-            ps.setString(1, username);
-            ps.setLong(2, orderId);
-            ps.setString(3, username);
-            if (ps.executeUpdate() > 0) {
-                return Response.ok(new Message("Order " + orderId + " shipped")).build();
+        try (Connection c = ds.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                long itemId;
+                int orderQty;
+                boolean cancelled;
+                boolean shipped;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT item_id, quantity, cancelled,"
+                                + "       date_shipped IS NOT NULL AS shipped"
+                                + " FROM " + ORDERS
+                                + " WHERE id = ? AND customer_id IN ("
+                                + "   SELECT customer_id FROM " + CUSTOMER
+                                + "   WHERE is_current AND first_name IS NOT NULL AND username = ?)"
+                                + " FOR UPDATE")) {
+                    ps.setLong(1, orderId);
+                    ps.setString(2, username);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            c.rollback();
+                            return Response.status(Response.Status.NOT_FOUND)
+                                    .entity(new Message("order " + orderId
+                                            + " not found for " + username)).build();
+                        }
+                        itemId = rs.getLong("item_id");
+                        orderQty = rs.getInt("quantity");
+                        cancelled = rs.getBoolean("cancelled");
+                        shipped = rs.getBoolean("shipped");
+                    }
+                }
+                if (cancelled || shipped) {
+                    c.rollback();
+                    String why = cancelled ? "cancelled" : "shipped";
+                    return Response.status(Response.Status.CONFLICT)
+                            .entity(new Message("order " + orderId
+                                    + " cannot be shipped because it is already " + why)).build();
+                }
+
+                String product;
+                int stock;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT product, quantity FROM " + INVENTORY
+                                + " WHERE is_current AND item_id = ? FOR UPDATE")) {
+                    ps.setLong(1, itemId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            c.rollback();
+                            return Response.status(Response.Status.CONFLICT)
+                                    .entity(new ShipConflict("item " + itemId
+                                            + " is not in inventory", 0, orderQty)).build();
+                        }
+                        product = rs.getString("product");
+                        stock = rs.getInt("quantity");
+                    }
+                }
+                if (product == null) {
+                    c.rollback();
+                    return Response.status(Response.Status.CONFLICT)
+                            .entity(new ShipConflict("item " + itemId
+                                    + " has been deleted from inventory", 0, orderQty)).build();
+                }
+
+                int shipQty;
+                if (shipQuantity != null) {
+                    if (shipQuantity < 1) {
+                        c.rollback();
+                        return Response.status(Response.Status.BAD_REQUEST)
+                                .entity(new Message("shipQuantity must be >= 1")).build();
+                    }
+                    if (shipQuantity > orderQty) {
+                        c.rollback();
+                        return Response.status(Response.Status.BAD_REQUEST)
+                                .entity(new Message("shipQuantity " + shipQuantity
+                                        + " exceeds ordered quantity " + orderQty)).build();
+                    }
+                    if (shipQuantity > stock) {
+                        c.rollback();
+                        return Response.status(Response.Status.CONFLICT)
+                                .entity(new ShipConflict("only " + stock + " "
+                                        + product + " in inventory", stock, orderQty)).build();
+                    }
+                    shipQty = shipQuantity;
+                } else {
+                    if (stock == 0) {
+                        c.rollback();
+                        return Response.status(Response.Status.CONFLICT)
+                                .entity(new ShipConflict("cannot ship order " + orderId
+                                        + ": 0 " + product + " in inventory",
+                                        0, orderQty)).build();
+                    }
+                    if (stock < orderQty) {
+                        c.rollback();
+                        return Response.status(Response.Status.CONFLICT)
+                                .entity(new ShipConflict("only " + stock + " "
+                                        + product + " in inventory (ordered " + orderQty + ")",
+                                        stock, orderQty)).build();
+                    }
+                    shipQty = orderQty;
+                }
+
+                if (shipQty != orderQty) {
+                    try (PreparedStatement ps = c.prepareStatement(
+                            "UPDATE " + ORDERS + " SET quantity = ?, changed_by = ?"
+                                    + " WHERE id = ?")) {
+                        ps.setInt(1, shipQty);
+                        ps.setString(2, username);
+                        ps.setLong(3, orderId);
+                        ps.executeUpdate();
+                    }
+                }
+
+                try (PreparedStatement ps = c.prepareStatement(
+                        "INSERT INTO " + INVENTORY
+                                + " (item_id, product, previous_value, op, quantity, price, changed_by)"
+                                + " SELECT item_id, product, product, 'update',"
+                                + "        quantity - ?, price, ?"
+                                + " FROM " + INVENTORY
+                                + " WHERE is_current AND item_id = ?")) {
+                    ps.setInt(1, shipQty);
+                    ps.setString(2, username);
+                    ps.setLong(3, itemId);
+                    ps.executeUpdate();
+                }
+
+                try (PreparedStatement ps = c.prepareStatement(
+                        "UPDATE " + ORDERS + " SET date_shipped = now(), changed_by = ?"
+                                + " WHERE id = ?")) {
+                    ps.setString(1, username);
+                    ps.setLong(2, orderId);
+                    ps.executeUpdate();
+                }
+
+                c.commit();
+                return Response.ok(new Message("Order " + orderId + " shipped ("
+                        + shipQty + " of " + product + ")")).build();
+            } catch (SQLException e) {
+                c.rollback();
+                throw e;
+            } finally {
+                c.setAutoCommit(true);
             }
-            return orderConflictOrNotFound(c, username, orderId, "shipped");
         }
     }
 

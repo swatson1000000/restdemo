@@ -14,13 +14,15 @@ Base URLs:
 - `http://hal9000:8080/restdemo/api/customer`
 - `http://hal9000:8080/restdemo/api/orders`
 - `http://hal9000:8080/restdemo/api/login` and `/api/me/*` — session-backed
-- `http://hal9000:8080/restdemo/{login,landing,customer-orders}.html` — web UI
+- `http://hal9000:8080/restdemo/{login,landing,customer-orders,new-order}.html` — web UI
 
 The three CRUD APIs require **BASIC auth** against GlassFish's file realm
 (role `inventory-user`). `/api/health`, `/openapi.json`, the login
 endpoint, the `/api/me/*` session API, and the HTML pages stay open at
 the container level — `/api/me/*` does its own session-based auth
-check. See [Authentication](#authentication) and
+check, and a servlet filter (`SessionAuthFilter`) redirects the
+session-only HTML pages to `login.html` when no session exists. See
+[Authentication](#authentication) and
 [Users and session login](#users-and-session-login) below.
 
 ## What's in the box
@@ -456,41 +458,61 @@ down to what the logged-in user owns.
 |--------|------------------------------------------------|------------------|-----------------|-----------------------------------------------------------------------|
 | GET    | `/api/me/customers`                            | —                | `[MyCustomer]`  | The caller's customers. LEFT JOINs orders for a per-customer `orderCount`. Ordered by `last_name, first_name, customer_id`. `X-Logged-In-As` response header. |
 | GET    | `/api/me/customers/{customerId}/orders`        | —                | `[MyOrder]`     | Ownership-checked. LEFT JOINs `inventory` for `itemName` (NULL if the item has been deleted). `X-Customer-Name` response header carries `"<first> <last>"`. 404 if the customer is not the caller's. |
+| GET    | `/api/me/items`                                | —                | `[MyItem]`      | All current, non-deleted inventory rows, ordered by `product`. Used by the `new-order.html` picker. |
+| POST   | `/api/me/customers/{customerId}/orders`        | form: `itemId`, `quantity` | `Message` | Owner-gated order create. 400 if `itemId`/`quantity < 1` or the item does not exist; 404 if the customer is not yours. `changed_by` = session username. Response is `Message` carrying the new order id (`"Order N created"`). |
 | PUT    | `/api/me/orders/{orderId}/quantity`            | form: `quantity` | `Message`       | 400 if `quantity < 1`. Owner-gated; 404 if the order's customer is not yours, 409 if it is already shipped or cancelled. |
-| POST   | `/api/me/orders/{orderId}/ship`                | —                | `Message`       | Flips `date_shipped = now()`. Owner-gated; 404 / 409 as above.        |
+| POST   | `/api/me/orders/{orderId}/ship`                | optional `?shipQuantity=N` | `Message`       | Transactional. Owner-gated. Verifies the order is pending, locks the order and the current inventory row, decrements inventory by the ship quantity (appends an `op=update` inventory row carrying product/price forward), then flips `date_shipped = now()`. Without `shipQuantity`: ships the full order quantity. Returns 409 `ShipConflict` `{"message","available","ordered"}` if stock is 0, less than the ordered quantity, or if the inventory item has been deleted — the caller can retry with `?shipQuantity=N` ≤ `available`. With `shipQuantity`: also updates `orders.quantity` to `N` before shipping. 400 if `shipQuantity < 1` or `shipQuantity > orderQty`; 404 if not yours; 409 if already shipped/cancelled. |
 | POST   | `/api/me/orders/{orderId}/cancel`              | —                | `Message`       | Flips `cancelled = TRUE`. Owner-gated; 404 / 409 as above.            |
 | POST   | `/api/me/orders/{orderId}/uncancel`            | —                | `Message`       | Flips `cancelled = FALSE`. Owner-gated; 404 if not yours, 409 `"order N is not cancelled"` if the order is already pending or shipped. |
 
 Response shapes:
 
 ```json
-MyCustomer  { "customerId": 4, "firstName": "Richard", "lastName": "Taylor",
-              "orderCount": 3 }
-MyOrder     { "orderId": 12, "itemId": 138, "itemName": "2x6x8 SPF",
-              "quantity": 7,
-              "dateOrdered": "2026-11-21T02:51:04Z",
-              "dateShipped": "2026-11-24T02:51:04Z",
-              "cancelled": false }
+MyCustomer    { "customerId": 4, "firstName": "Richard", "lastName": "Taylor",
+                "orderCount": 3 }
+MyOrder       { "orderId": 12, "itemId": 138, "itemName": "2x6x8 SPF",
+                "quantity": 7,
+                "dateOrdered": "2026-11-21T02:51:04Z",
+                "dateShipped": "2026-11-24T02:51:04Z",
+                "cancelled": false }
+MyItem        { "itemId": 162, "product": "100ft Garden Hose",
+                "quantity": 46, "price": 44.99 }
+ShipConflict  { "message": "only 3 100ft Garden Hose in inventory (ordered 10)",
+                "available": 3, "ordered": 10 }
 ```
 
 - `itemName` is `null` when the referenced inventory item has been
   deleted (no current, non-NULL `product` row).
-- Mutations all use a single ownership-gated SQL `UPDATE` with a
-  subquery `WHERE customer_id IN (SELECT ... WHERE username = ?)`. On
-  zero rows updated a follow-up query distinguishes 404 (not owned /
-  not found) from 409 (wrong state).
+- Quantity-update, cancel, and uncancel all use a single ownership-gated
+  SQL `UPDATE` with a subquery
+  `WHERE customer_id IN (SELECT ... WHERE username = ?)`. On zero rows
+  updated a follow-up query distinguishes 404 (not owned / not found)
+  from 409 (wrong state).
+- `/ship` is the exception: it runs in a `setAutoCommit(false)`
+  transaction, taking `SELECT ... FOR UPDATE` locks on both the order
+  row and the current inventory row before deciding. This serializes
+  concurrent ships against the same item so the inventory decrement
+  can't race, and keeps order-state and inventory-state writes atomic.
+  The inventory decrement is an `INSERT ... SELECT` that appends a
+  new `op=update` row (`quantity - shipQty`, product/price carried
+  forward); the `inv_make_current` trigger flips `is_current`.
 
 ### Web UI
 
-Three static pages served from the WAR root; all outside the BASIC
-constraints. Each one redirects to `login.html` on a 401 from
-`/api/me/*`.
+Four static pages served from the WAR root. `login.html` is open;
+`landing.html`, `customer-orders.html`, and `new-order.html` are
+server-side gated by `SessionAuthFilter` — any request without a
+`JSESSIONID`-backed session returns `302 → login.html` before the file
+is served. The pages additionally handle a 401 from `/api/me/*`
+in-browser by setting `window.location.href = 'login.html'`, which
+covers the case where the session expires mid-page.
 
 | URL                                                  | Purpose                                                              |
 |------------------------------------------------------|----------------------------------------------------------------------|
 | `http://hal9000:8080/restdemo/login.html`            | UserName / Password form. POSTs form-encoded to `/api/login`. Redirects to `landing.html` on success. |
-| `http://hal9000:8080/restdemo/landing.html`          | Session user's customer list. Single **Name** column in `Lastname, Firstname` format plus an **Orders** cell: `View orders (N)` when `orderCount > 0`, otherwise a muted `No orders`. |
-| `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. Bottom **← Back to My Customers** button. |
+| `http://hal9000:8080/restdemo/landing.html`          | Session user's customer list. Columns: **Name** in `Lastname, Firstname` format; **Orders** — `View orders (N)` when `orderCount > 0`, otherwise a muted `No orders`; **Actions** — a per-row **New order** button linking to `new-order.html?customerId=X`. |
+| `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. **Ship** confirms, calls `/api/me/orders/{id}/ship`; on a 409 `ShipConflict` with `available > 0` prompts "Only N in inventory (ordered M). Ship N instead?" and retries with `?shipQuantity=N`; on `available == 0` alerts "Cannot ship… none in inventory." Bottom **← Back to My Customers** button. |
+| `http://hal9000:8080/restdemo/new-order.html`        | `?customerId=X`. Title is driven by `X-Customer-Name`. Item `<select>` populated from `/api/me/items` (`product ($price, N in stock)`), quantity input capped at the selected item's current stock (`<input max=N>`, re-synced on every dropdown change; stale values clamp down), **Create order** submit (disabled with "Selected item is out of stock." when stock is 0), and a **← Back to My Customers** button. The `/api/me/items` fetch uses `cache: 'no-store'` so each landing re-reads current stock. On success, redirects back to `landing.html`. The cap is UI-only — `/api/me/customers/{customerId}/orders` does not reject `quantity > stock`. |
 
 ## Deployment
 

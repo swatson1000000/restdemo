@@ -178,16 +178,33 @@ async function cancelOrder(orderId) {
 
 async function shipOrder(orderId) {
     if (!window.confirm('Ship order #' + orderId + '?')) return;
-    const res = await fetch('api/me/orders/' + encodeURIComponent(orderId) + '/ship', {
+    let res = await fetch('api/me/orders/' + encodeURIComponent(orderId) + '/ship', {
         method: 'POST',
         headers: { 'Accept': 'application/json' }
     });
-    if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        alert(data.message || ('Ship failed (' + res.status + ')'));
+    if (res.ok) { load(); return; }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && typeof data.available === 'number') {
+        if (data.available === 0) {
+            alert(data.message
+                  || ('Cannot ship order #' + orderId + ': none in inventory.'));
+            return;
+        }
+        if (!window.confirm('Only ' + data.available + ' in inventory (ordered '
+                            + data.ordered + '). Ship ' + data.available + ' instead?')) {
+            return;
+        }
+        res = await fetch('api/me/orders/' + encodeURIComponent(orderId)
+                          + '/ship?shipQuantity=' + encodeURIComponent(data.available), {
+            method: 'POST',
+            headers: { 'Accept': 'application/json' }
+        });
+        if (res.ok) { load(); return; }
+        const d2 = await res.json().catch(() => ({}));
+        alert(d2.message || ('Ship failed (' + res.status + ')'));
         return;
     }
-    load();
+    alert(data.message || ('Ship failed (' + res.status + ')'));
 }
 
 async function uncancelOrder(orderId) {
