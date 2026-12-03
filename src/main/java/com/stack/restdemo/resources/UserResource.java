@@ -12,11 +12,13 @@ import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
 import jakarta.enterprise.context.Dependent;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.DefaultValue;
+import jakarta.ws.rs.FormParam;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.PUT;
@@ -49,6 +51,9 @@ public class UserResource {
     @Context
     private SecurityContext security;
 
+    @Context
+    private HttpServletRequest request;
+
     void setDataSource(DataSource ds) {
         this.ds = ds;
     }
@@ -57,10 +62,18 @@ public class UserResource {
         this.security = ctx;
     }
 
+    void setRequest(HttpServletRequest request) {
+        this.request = request;
+    }
+
     private String currentUser() {
         if (security == null) return "anonymous";
         Principal p = security.getUserPrincipal();
         return p == null ? "anonymous" : p.getName();
+    }
+
+    private boolean isSessionAuth() {
+        return request != null && "session".equals(request.getAttribute("auth.source"));
     }
 
     // ---- CRUD endpoints -----------------------------------------------------
@@ -233,6 +246,26 @@ public class UserResource {
             }
             return Response.ok(new UserHistoryResponse(userId, entries)).build();
         }
+    }
+
+    @POST
+    @Path("password")
+    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response passwordChange(@FormParam("currentPassword") String currentPassword,
+                                   @FormParam("newPassword") String newPassword) throws SQLException {
+        if (!isSessionAuth()) {
+            return Response.status(Response.Status.UNAUTHORIZED)
+                    .entity(new Message("session login required")).build();
+        }
+        if (currentPassword == null || currentPassword.isEmpty()) return bad("currentPassword required");
+        if (newPassword == null     || newPassword.isEmpty())     return bad("newPassword required");
+        if (currentPassword.equals(newPassword)) return bad("newPassword must differ from currentPassword");
+        if (changePassword(currentUser(), currentPassword, newPassword) == 0) {
+            return Response.status(Response.Status.UNAUTHORIZED)
+                    .entity(new Message("current password is incorrect")).build();
+        }
+        return Response.ok(new Message("password updated")).build();
     }
 
     // ---- Internal API used by /api/me/* ------------------------------------

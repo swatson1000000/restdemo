@@ -80,18 +80,20 @@ form.addEventListener('submit', async (ev) => {
     }
     const btn = form.querySelector('button.submit');
     btn.disabled = true;
-    const body = new URLSearchParams();
-    body.set('firstName', first);
-    body.set('lastName',  last);
-    if (address.value.trim() !== '') body.set('address', address.value.trim());
-    body.set('age', String(ageN));
+    const body = {
+        firstName: first,
+        lastName:  last,
+        age:       ageN
+    };
+    const addr = address.value.trim();
+    if (addr !== '') body.address = addr;
     let res;
     try {
-        res = await fetch('api/me/customers', {
+        res = await fetch('api/customer/add', {
             method: 'POST',
             headers: { 'Accept': 'application/json',
-                       'Content-Type': 'application/x-www-form-urlencoded' },
-            body
+                       'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
         });
     } catch (e) {
         status.textContent = 'Network error: ' + e.message;

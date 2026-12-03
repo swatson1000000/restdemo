@@ -20,38 +20,10 @@
     </security-constraint>
 
     <security-constraint>
-        <display-name>Customer API requires authentication</display-name>
-        <web-resource-collection>
-            <web-resource-name>customer</web-resource-name>
-            <url-pattern>/api/customer/*</url-pattern>
-        </web-resource-collection>
-        <auth-constraint>
-            <role-name>inventory-user</role-name>
-        </auth-constraint>
-        <user-data-constraint>
-            <transport-guarantee>CONFIDENTIAL</transport-guarantee>
-        </user-data-constraint>
-    </security-constraint>
-
-    <security-constraint>
         <display-name>Orders API requires authentication</display-name>
         <web-resource-collection>
             <web-resource-name>orders</web-resource-name>
             <url-pattern>/api/orders/*</url-pattern>
-        </web-resource-collection>
-        <auth-constraint>
-            <role-name>inventory-user</role-name>
-        </auth-constraint>
-        <user-data-constraint>
-            <transport-guarantee>CONFIDENTIAL</transport-guarantee>
-        </user-data-constraint>
-    </security-constraint>
-
-    <security-constraint>
-        <display-name>User API requires authentication</display-name>
-        <web-resource-collection>
-            <web-resource-name>user</web-resource-name>
-            <url-pattern>/api/user/*</url-pattern>
         </web-resource-collection>
         <auth-constraint>
             <role-name>inventory-user</role-name>

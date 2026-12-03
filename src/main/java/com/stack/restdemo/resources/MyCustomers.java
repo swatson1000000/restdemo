@@ -11,7 +11,6 @@ import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
 import jakarta.ejb.EJB;
-import jakarta.inject.Inject;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 import jakarta.ws.rs.Consumes;
@@ -41,25 +40,11 @@ public class MyCustomers {
     @EJB
     private Shipped shippedNotifier;
 
-    @Inject
-    private Customers customersResource;
-
-    @Inject
-    private UserResource usersResource;
-
     @Context
     private HttpServletRequest request;
 
     void setDataSource(DataSource ds) {
         this.ds = ds;
-    }
-
-    void setCustomers(Customers customers) {
-        this.customersResource = customers;
-    }
-
-    void setUsers(UserResource users) {
-        this.usersResource = users;
     }
 
     void setRequest(HttpServletRequest request) {
@@ -180,102 +165,6 @@ public class MyCustomers {
             }
             return Response.ok(orders).header("X-Customer-Name", customerName).build();
         }
-    }
-
-    @GET
-    @Path("customers/details")
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response myCustomerDetails(@QueryParam("limit") Integer limit,
-                                      @QueryParam("offset") Integer offset) throws SQLException {
-        String username = sessionUser();
-        if (username == null) return unauthorized();
-        if (limit != null && (limit < 1 || limit > 1000)) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("limit must be in [1, 1000]")).build();
-        }
-        if (offset != null && offset < 0) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("offset must be >= 0")).build();
-        }
-        int effectiveLimit  = limit  == null ? 1000 : limit;
-        int effectiveOffset = offset == null ? 0    : offset;
-        Customers.ListResult<Customer> result = customersResource.listCustomers(
-                null, username, Customers.SortBy.NAME, effectiveLimit, effectiveOffset);
-        List<MyCustomerDetails> rows = new ArrayList<>(result.rows.size());
-        for (Customer c : result.rows) {
-            rows.add(new MyCustomerDetails(c.customerId(), c.firstName(),
-                    c.lastName(), c.address(), c.age()));
-        }
-        return Response.ok(rows)
-                .header("X-Total-Count", result.total)
-                .header("X-Logged-In-As", username).build();
-    }
-
-    @POST
-    @Path("customers")
-    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response createCustomer(@FormParam("firstName") String firstName,
-                                   @FormParam("lastName") String lastName,
-                                   @FormParam("address") String address,
-                                   @FormParam("age") Integer age) throws SQLException {
-        String username = sessionUser();
-        if (username == null) return unauthorized();
-        if (firstName == null || firstName.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("firstName must not be blank")).build();
-        }
-        if (lastName == null || lastName.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("lastName must not be blank")).build();
-        }
-        if (age == null || age < 0 || age > 150) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("age must be in [0, 150]")).build();
-        }
-        String trimmedAddress = (address == null || address.isBlank()) ? null : address;
-        long customerId = customersResource.addCustomer(
-                firstName, lastName, trimmedAddress, age, username, username);
-        return Response.ok(new Message("Customer " + customerId + " created")).build();
-    }
-
-    @PUT
-    @Path("customers/{customerId}")
-    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response updateCustomer(@PathParam("customerId") long customerId,
-                                   @FormParam("firstName") String firstName,
-                                   @FormParam("lastName") String lastName,
-                                   @FormParam("address") String address,
-                                   @FormParam("age") Integer age) throws SQLException {
-        String username = sessionUser();
-        if (username == null) return unauthorized();
-        if (!isSuperuser()) return forbidden();
-        if (firstName == null && lastName == null && address == null && age == null) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("At least one of firstName, lastName, address, age must be supplied"))
-                    .build();
-        }
-        if (firstName != null && firstName.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("firstName must not be blank")).build();
-        }
-        if (lastName != null && lastName.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("lastName must not be blank")).build();
-        }
-        if (age != null && (age < 0 || age > 150)) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("age must be in [0, 150]")).build();
-        }
-        int rows = customersResource.updateCustomer(
-                customerId, firstName, lastName, address, age, username, username);
-        if (rows == 0) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity(new Message("customer " + customerId
-                            + " not owned by " + username)).build();
-        }
-        return Response.ok(new Message("customer " + customerId + " updated")).build();
     }
 
     @GET
@@ -704,33 +593,6 @@ public class MyCustomers {
                 c.setAutoCommit(true);
             }
         }
-    }
-
-    @POST
-    @Path("password")
-    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response changePassword(@FormParam("currentPassword") String currentPassword,
-                                   @FormParam("newPassword") String newPassword) throws SQLException {
-        String username = sessionUser();
-        if (username == null) return unauthorized();
-        if (currentPassword == null || currentPassword.isEmpty()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("currentPassword required")).build();
-        }
-        if (newPassword == null || newPassword.isEmpty()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("newPassword required")).build();
-        }
-        if (currentPassword.equals(newPassword)) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new Message("newPassword must differ from currentPassword")).build();
-        }
-        if (usersResource.changePassword(username, currentPassword, newPassword) == 0) {
-            return Response.status(Response.Status.UNAUTHORIZED)
-                    .entity(new Message("current password is incorrect")).build();
-        }
-        return Response.ok(new Message("password updated")).build();
     }
 
     private Response orderConflictOrNotFound(Connection c, String username, long orderId,

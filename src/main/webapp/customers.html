@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Customers</title>
+    <script src="crumbs.js" defer></script>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
+        header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
+                 display: flex; justify-content: space-between; align-items: baseline; }
+        header h1 { margin: 0; font-size: 1.25rem; }
+        header a { color: #2563eb; text-decoration: none; }
+        header a:hover { text-decoration: underline; }
+        main { padding: 1.5rem 2rem; }
+        table { border-collapse: collapse; width: 100%; max-width: 1100px; background: #fff;
+                border-radius: 6px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+        th, td { padding: 0.6rem 0.85rem; text-align: left; border-bottom: 1px solid #eef0f3; }
+        th { background: #f9fafb; font-weight: 600; font-size: 0.85rem;
+             text-transform: uppercase; letter-spacing: 0.03em; color: #555; }
+        td.age { text-align: right; }
+        tr:last-child td { border-bottom: 0; }
+        tr:hover td { background: #fafbfc; }
+        .count { color: #555; font-size: 0.9rem; margin-bottom: 0.5rem; }
+        .status { color: #b91c1c; padding: 0.5rem 0; min-height: 1.2em; }
+        .status.ok { color: #15803d; }
+        a.edit { color: #2563eb; text-decoration: none; }
+        a.edit:hover { text-decoration: underline; }
+        a.edit.empty { color: #999; font-style: italic; }
+        .pager { display: flex; gap: 0.5rem; align-items: center;
+                 margin-top: 1rem; max-width: 1100px; }
+        .pager .spacer { flex: 1; }
+        .pager span { color: #555; font-size: 0.9rem; }
+        button { padding: 0.45rem 0.9rem; background: #fff; color: #2563eb;
+                 border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.9rem;
+                 cursor: pointer; }
+        button:hover:not(:disabled) { background: #eff6ff; border-color: #bfdbfe; }
+        button:disabled { color: #999; cursor: not-allowed; }
+        .footer { max-width: 1100px; margin-top: 1.5rem; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Customers</h1>
+    <small id="who"></small>
+</header>
+<nav id="crumbs"></nav>
+<main>
+    <div class="count" id="count"></div>
+    <div class="status" id="status"></div>
+    <table id="table" hidden>
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>First name</th>
+                <th>Last name</th>
+                <th>Address</th>
+                <th class="age">Age</th>
+            </tr>
+        </thead>
+        <tbody></tbody>
+    </table>
+    <div class="pager">
+        <button type="button" id="prev">&larr; Prev</button>
+        <button type="button" id="next">Next &rarr;</button>
+        <span id="page"></span>
+        <div class="spacer"></div>
+    </div>
+    <div class="footer">
+        <button type="button" class="back"
+                onclick="window.location.href='maintenance.html'">
+            &larr; Back to Maintenance
+        </button>
+    </div>
+</main>
+<script>
+async function requireSuperuser() {
+    try {
+        const r = await fetch('api/me/customers',
+            { headers: { 'Accept': 'application/json' } });
+        if (r.status === 401) { window.location.href = 'login.html'; return false; }
+        if (r.headers.get('X-Superuser') !== 'true') {
+            window.location.href = 'maintenance.html?denied=1';
+            return false;
+        }
+        return true;
+    } catch (_) {
+        return true;
+    }
+}
+
+const PAGE = 20;
+const tbody  = document.querySelector('#table tbody');
+const table  = document.getElementById('table');
+const count  = document.getElementById('count');
+const status = document.getElementById('status');
+const who    = document.getElementById('who');
+const prev   = document.getElementById('prev');
+const next   = document.getElementById('next');
+const pageEl = document.getElementById('page');
+
+let offset = Math.max(0, Number(new URLSearchParams(location.search).get('offset') || 0));
+let total  = 0;
+
+const esc = s => (s == null ? '' : String(s)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+
+function setStatus(msg, ok) {
+    status.textContent = msg || '';
+    status.className = 'status' + (msg && ok ? ' ok' : '');
+}
+
+async function load() {
+    setStatus('');
+    let res;
+    try {
+        res = await fetch('api/customer/get?limit=' + PAGE + '&offset=' + offset,
+            { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
+    } catch (e) { setStatus('Network error: ' + e.message); return; }
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    if (!res.ok) { setStatus('Failed to load customers (' + res.status + ')'); return; }
+    const username = res.headers.get('X-Logged-In-As');
+    if (username) who.textContent = 'Signed in as ' + username;
+    total = Number(res.headers.get('X-Total-Count') || 0);
+    const rows = await res.json();
+    if (rows.length === 0 && offset > 0) {
+        offset = Math.max(0, total - PAGE);
+        return load();
+    }
+    render(rows);
+}
+
+function cellLink(id, field, value, placeholder) {
+    const display = value == null || value === '' ? (placeholder || '—') : value;
+    const cls = value == null || value === '' ? 'edit empty' : 'edit';
+    return '<a class="' + cls + '" href="#" data-id="' + esc(id)
+         + '" data-field="' + esc(field)
+         + '" data-value="' + esc(value == null ? '' : value) + '">'
+         + esc(display) + '</a>';
+}
+
+function render(rows) {
+    const from = total === 0 ? 0 : offset + 1;
+    const to   = Math.min(offset + rows.length, total);
+    count.textContent = total + ' customer' + (total === 1 ? '' : 's')
+                      + (total ? '; showing ' + from + '–' + to : '');
+    pageEl.textContent = total === 0
+        ? ''
+        : 'page ' + (Math.floor(offset / PAGE) + 1)
+          + ' of ' + Math.max(1, Math.ceil(total / PAGE));
+    prev.disabled = offset <= 0;
+    next.disabled = offset + rows.length >= total;
+    tbody.innerHTML = rows.map(r =>
+        '<tr>'
+        + '<td>' + esc(r.customerId) + '</td>'
+        + '<td>' + cellLink(r.customerId, 'firstName', r.firstName) + '</td>'
+        + '<td>' + cellLink(r.customerId, 'lastName',  r.lastName)  + '</td>'
+        + '<td>' + cellLink(r.customerId, 'address',   r.address, 'add address') + '</td>'
+        + '<td class="age">' + cellLink(r.customerId, 'age', r.age) + '</td>'
+        + '</tr>').join('');
+    table.hidden = false;
+}
+
+tbody.addEventListener('click', async (ev) => {
+    const a = ev.target.closest('a.edit');
+    if (!a) return;
+    ev.preventDefault();
+    const id    = a.getAttribute('data-id');
+    const field = a.getAttribute('data-field');
+    const value = a.getAttribute('data-value');
+
+    const input = window.prompt('New ' + field + ' for customer #' + id + ':', value);
+    if (input == null) return;
+    const trimmed = input.trim();
+    if (trimmed === value) return;
+
+    if ((field === 'firstName' || field === 'lastName') && trimmed === '') {
+        setStatus(field + ' must not be blank.');
+        return;
+    }
+    if (field === 'age') {
+        const n = Number(trimmed);
+        if (!Number.isInteger(n) || n < 0 || n > 150) {
+            setStatus('Age must be an integer in [0, 150].');
+            return;
+        }
+    }
+
+    const body = {};
+    body[field] = field === 'age' ? Number(trimmed) : trimmed;
+
+    let res;
+    try {
+        res = await fetch('api/customer/update/' + encodeURIComponent(id), {
+            method: 'PUT',
+            headers: { 'Accept': 'application/json',
+                       'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+    } catch (e) { setStatus('Network error: ' + e.message); return; }
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setStatus(data.message || ('Update failed (' + res.status + ')')); return; }
+    setStatus(data.message || 'Updated.', true);
+    load();
+});
+
+prev.addEventListener('click', () => { offset = Math.max(0, offset - PAGE); load(); });
+next.addEventListener('click', () => { offset = offset + PAGE; load(); });
+
+(async () => { if (await requireSuperuser()) load(); })();
+</script>
+</body>
+</html>

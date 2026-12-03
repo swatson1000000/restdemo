@@ -13,6 +13,7 @@ import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
 import jakarta.enterprise.context.Dependent;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.ws.rs.Consumes;
@@ -49,6 +50,9 @@ public class Customers {
     @Context
     private SecurityContext security;
 
+    @Context
+    private HttpServletRequest request;
+
     void setDataSource(DataSource ds) {
         this.ds = ds;
     }
@@ -57,10 +61,24 @@ public class Customers {
         this.security = ctx;
     }
 
+    void setRequest(HttpServletRequest request) {
+        this.request = request;
+    }
+
     private String currentUser() {
         if (security == null) return "anonymous";
         Principal p = security.getUserPrincipal();
         return p == null ? "anonymous" : p.getName();
+    }
+
+    /** True when the request was authed via session (and therefore scoped to the session user). */
+    private boolean isSessionAuth() {
+        return request != null && "session".equals(request.getAttribute("auth.source"));
+    }
+
+    /** The username to use as ownership filter on reads/writes — null for BASIC, session user for session. */
+    private String sessionOwner() {
+        return isSessionAuth() ? currentUser() : null;
     }
 
     // ---- CRUD endpoints -----------------------------------------------------
@@ -71,7 +89,7 @@ public class Customers {
     @Produces(MediaType.APPLICATION_JSON)
     public Response add(@NotNull @Valid CustomerCreate body) throws SQLException {
         long customerId = addCustomer(body.firstName(), body.lastName(),
-                body.address(), body.age(), currentUser(), null);
+                body.address(), body.age(), currentUser(), sessionOwner());
         return Response.ok(new Customer(customerId, body.firstName(),
                 body.lastName(), body.address(), body.age())).build();
     }
@@ -85,8 +103,11 @@ public class Customers {
             @QueryParam("offset") @DefaultValue("0") int offset) throws SQLException {
         if (limit < 1 || limit > 1000) return bad("limit must be between 1 and 1000");
         if (offset < 0)                 return bad("offset must be >= 0");
-        ListResult<Customer> result = listCustomers(q, null, SortBy.ID, limit, offset);
-        return Response.ok(result.rows).header("X-Total-Count", result.total).build();
+        SortBy sort = isSessionAuth() ? SortBy.NAME : SortBy.ID;
+        ListResult<Customer> result = listCustomers(q, sessionOwner(), sort, limit, offset);
+        Response.ResponseBuilder rb = Response.ok(result.rows).header("X-Total-Count", result.total);
+        if (isSessionAuth()) rb.header("X-Logged-In-As", currentUser());
+        return rb.build();
     }
 
     @GET
@@ -123,7 +144,7 @@ public class Customers {
         Response err = validateUpdate(body);
         if (err != null) return err;
         int rows = updateCustomer(customerId, body.firstName(), body.lastName(),
-                body.address(), body.age(), currentUser(), null);
+                body.address(), body.age(), currentUser(), sessionOwner());
         if (rows > 0) return Response.ok(new Message("Customer " + customerId + " updated")).build();
         return notFound("Customer " + customerId + " not found");
     }
@@ -132,6 +153,7 @@ public class Customers {
     @Path("delete/{customerId}")
     @Produces(MediaType.APPLICATION_JSON)
     public Response delete(@PathParam("customerId") long customerId) throws SQLException {
+        String owner = sessionOwner();
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
@@ -141,9 +163,12 @@ public class Customers {
                              + "        " + SNAPSHOT_JSON + ","
                              + "        'delete', ?, username"
                              + " FROM " + TABLE
-                             + " WHERE is_current AND customer_id = ? AND first_name IS NOT NULL")) {
+                             + " WHERE is_current AND customer_id = ? AND first_name IS NOT NULL"
+                             + "   AND (CAST(? AS TEXT) IS NULL OR username = ?)")) {
             ps.setString(1, currentUser());
             ps.setLong(2, customerId);
+            ps.setString(3, owner);
+            ps.setString(4, owner);
             int rows = ps.executeUpdate();
             if (rows > 0) return Response.ok(new Message("Customer " + customerId + " removed")).build();
             return notFound("Customer " + customerId + " not found");
