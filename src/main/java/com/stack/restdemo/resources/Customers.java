@@ -12,6 +12,7 @@ import java.util.List;
 import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
+import jakarta.enterprise.context.Dependent;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.ws.rs.Consumes;
@@ -30,9 +31,10 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.SecurityContext;
 
 @Path("customer")
+@Dependent
 public class Customers {
 
-    private static final String TABLE = "\"STEVE\".customer";
+    private static final String TABLE = "\"REST\".customer";
 
     private static final String SNAPSHOT_JSON =
             "json_build_object("
@@ -61,29 +63,17 @@ public class Customers {
         return p == null ? "anonymous" : p.getName();
     }
 
+    // ---- CRUD endpoints -----------------------------------------------------
+
     @POST
     @Path("add")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
     public Response add(@NotNull @Valid CustomerCreate body) throws SQLException {
-        try (Connection c = ds.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "INSERT INTO " + TABLE
-                             + " (first_name, last_name, address, age, previous_value, op, changed_by)"
-                             + " VALUES (?, ?, ?, ?, NULL, 'add', ?)"
-                             + " RETURNING customer_id")) {
-            ps.setString(1, body.firstName());
-            ps.setString(2, body.lastName());
-            ps.setString(3, body.address());
-            ps.setInt(4, body.age());
-            ps.setString(5, currentUser());
-            try (ResultSet rs = ps.executeQuery()) {
-                rs.next();
-                long customerId = rs.getLong(1);
-                return Response.ok(new Customer(customerId, body.firstName(),
-                        body.lastName(), body.address(), body.age())).build();
-            }
-        }
+        long customerId = addCustomer(body.firstName(), body.lastName(),
+                body.address(), body.age(), currentUser(), null);
+        return Response.ok(new Customer(customerId, body.firstName(),
+                body.lastName(), body.address(), body.age())).build();
     }
 
     @GET
@@ -93,57 +83,10 @@ public class Customers {
             @QueryParam("q") String q,
             @QueryParam("limit") @DefaultValue("100") int limit,
             @QueryParam("offset") @DefaultValue("0") int offset) throws SQLException {
-        if (limit < 1 || limit > 1000) {
-            return bad("limit must be between 1 and 1000");
-        }
-        if (offset < 0) {
-            return bad("offset must be >= 0");
-        }
-        String like = q == null || q.isEmpty() ? null : "%" + q + "%";
-        try (Connection c = ds.getConnection()) {
-            long total;
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT COUNT(*) FROM " + TABLE
-                            + " WHERE is_current AND first_name IS NOT NULL"
-                            + "   AND (CAST(? AS TEXT) IS NULL"
-                            + "        OR first_name ILIKE ?"
-                            + "        OR last_name ILIKE ?"
-                            + "        OR address ILIKE ?)")) {
-                ps.setString(1, like);
-                ps.setString(2, like);
-                ps.setString(3, like);
-                ps.setString(4, like);
-                try (ResultSet rs = ps.executeQuery()) {
-                    rs.next();
-                    total = rs.getLong(1);
-                }
-            }
-
-            List<Customer> items = new ArrayList<>();
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT customer_id, first_name, last_name, address, age FROM " + TABLE
-                            + " WHERE is_current AND first_name IS NOT NULL"
-                            + "   AND (CAST(? AS TEXT) IS NULL"
-                            + "        OR first_name ILIKE ?"
-                            + "        OR last_name ILIKE ?"
-                            + "        OR address ILIKE ?)"
-                            + " ORDER BY customer_id LIMIT ? OFFSET ?")) {
-                ps.setString(1, like);
-                ps.setString(2, like);
-                ps.setString(3, like);
-                ps.setString(4, like);
-                ps.setInt(5, limit);
-                ps.setInt(6, offset);
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        items.add(new Customer(
-                                rs.getLong(1), rs.getString(2), rs.getString(3),
-                                rs.getString(4), (Integer) rs.getObject(5)));
-                    }
-                }
-            }
-            return Response.ok(items).header("X-Total-Count", total).build();
-        }
+        if (limit < 1 || limit > 1000) return bad("limit must be between 1 and 1000");
+        if (offset < 0)                 return bad("offset must be >= 0");
+        ListResult<Customer> result = listCustomers(q, null, SortBy.ID, limit, offset);
+        return Response.ok(result.rows).header("X-Total-Count", result.total).build();
     }
 
     @GET
@@ -177,50 +120,12 @@ public class Customers {
     @Produces(MediaType.APPLICATION_JSON)
     public Response update(@PathParam("customerId") long customerId, Customer body)
             throws SQLException {
-        if (body == null
-                || (body.firstName() == null && body.lastName() == null
-                        && body.address() == null && body.age() == null)) {
-            return bad("At least one of firstName, lastName, address, age must be supplied");
-        }
-        if (body.firstName() != null && body.firstName().isEmpty()) {
-            return bad("firstName must be non-empty");
-        }
-        if (body.lastName() != null && body.lastName().isEmpty()) {
-            return bad("lastName must be non-empty");
-        }
-        if (body.age() != null && (body.age() < 0 || body.age() > 150)) {
-            return bad("age must be between 0 and 150");
-        }
-        try (Connection c = ds.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "INSERT INTO " + TABLE
-                             + " (customer_id, first_name, last_name, address, age,"
-                             + "  previous_value, op, changed_by, username)"
-                             + " SELECT customer_id,"
-                             + "        COALESCE(?, first_name),"
-                             + "        COALESCE(?, last_name),"
-                             + "        COALESCE(?, address),"
-                             + "        COALESCE(?, age),"
-                             + "        " + SNAPSHOT_JSON + ","
-                             + "        'update', ?, username"
-                             + " FROM " + TABLE
-                             + " WHERE is_current AND customer_id = ? AND first_name IS NOT NULL")) {
-            ps.setString(1, body.firstName());
-            ps.setString(2, body.lastName());
-            ps.setString(3, body.address());
-            if (body.age() == null) {
-                ps.setNull(4, Types.INTEGER);
-            } else {
-                ps.setInt(4, body.age());
-            }
-            ps.setString(5, currentUser());
-            ps.setLong(6, customerId);
-            int rows = ps.executeUpdate();
-            if (rows > 0) {
-                return Response.ok(new Message("Customer " + customerId + " updated")).build();
-            }
-            return notFound("Customer " + customerId + " not found");
-        }
+        Response err = validateUpdate(body);
+        if (err != null) return err;
+        int rows = updateCustomer(customerId, body.firstName(), body.lastName(),
+                body.address(), body.age(), currentUser(), null);
+        if (rows > 0) return Response.ok(new Message("Customer " + customerId + " updated")).build();
+        return notFound("Customer " + customerId + " not found");
     }
 
     @DELETE
@@ -240,9 +145,7 @@ public class Customers {
             ps.setString(1, currentUser());
             ps.setLong(2, customerId);
             int rows = ps.executeUpdate();
-            if (rows > 0) {
-                return Response.ok(new Message("Customer " + customerId + " removed")).build();
-            }
+            if (rows > 0) return Response.ok(new Message("Customer " + customerId + " removed")).build();
             return notFound("Customer " + customerId + " not found");
         }
     }
@@ -267,9 +170,7 @@ public class Customers {
             ps.setString(1, currentUser());
             ps.setLong(2, customerId);
             int rows = ps.executeUpdate();
-            if (rows > 0) {
-                return Response.ok(new Message("Customer " + customerId + " restored")).build();
-            }
+            if (rows > 0) return Response.ok(new Message("Customer " + customerId + " restored")).build();
             return notFound("No deleted customer with id " + customerId);
         }
     }
@@ -283,9 +184,7 @@ public class Customers {
                     "SELECT 1 FROM " + TABLE + " WHERE customer_id = ? LIMIT 1")) {
                 ps.setLong(1, customerId);
                 try (ResultSet rs = ps.executeQuery()) {
-                    if (!rs.next()) {
-                        return notFound("No customer with id " + customerId);
-                    }
+                    if (!rs.next()) return notFound("No customer with id " + customerId);
                 }
             }
 
@@ -314,6 +213,137 @@ public class Customers {
             }
             return Response.ok(new CustomerHistoryResponse(customerId, entries)).build();
         }
+    }
+
+    // ---- Internal API used by /api/me/* ------------------------------------
+    //
+    // These methods are the single source of truth for customer-table SQL.
+    // The REST handlers above call them with ownerUsername=null; MyCustomers
+    // calls them with the session user as ownerUsername so writes are scoped.
+
+    static final class ListResult<T> {
+        final List<T> rows;
+        final long total;
+        ListResult(List<T> rows, long total) { this.rows = rows; this.total = total; }
+    }
+
+    long addCustomer(String firstName, String lastName, String address, Integer age,
+                     String changedBy, String ownerUsername) throws SQLException {
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "INSERT INTO " + TABLE
+                             + " (first_name, last_name, address, age,"
+                             + "  previous_value, op, changed_by, username)"
+                             + " VALUES (?, ?, ?, ?, NULL, 'add', ?, ?) RETURNING customer_id")) {
+            ps.setString(1, firstName);
+            ps.setString(2, lastName);
+            ps.setString(3, address);
+            ps.setInt(4, age);
+            ps.setString(5, changedBy);
+            ps.setString(6, ownerUsername);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
+    }
+
+    int updateCustomer(long customerId, String firstName, String lastName, String address,
+                       Integer age, String changedBy, String ownerUsername) throws SQLException {
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "INSERT INTO " + TABLE
+                             + " (customer_id, first_name, last_name, address, age,"
+                             + "  previous_value, op, changed_by, username)"
+                             + " SELECT customer_id,"
+                             + "        COALESCE(?, first_name),"
+                             + "        COALESCE(?, last_name),"
+                             + "        COALESCE(?, address),"
+                             + "        COALESCE(?, age),"
+                             + "        " + SNAPSHOT_JSON + ","
+                             + "        'update', ?, username"
+                             + " FROM " + TABLE
+                             + " WHERE is_current AND customer_id = ? AND first_name IS NOT NULL"
+                             + "   AND (CAST(? AS TEXT) IS NULL OR username = ?)")) {
+            ps.setString(1, firstName);
+            ps.setString(2, lastName);
+            ps.setString(3, address);
+            if (age == null) ps.setNull(4, Types.INTEGER); else ps.setInt(4, age);
+            ps.setString(5, changedBy);
+            ps.setLong(6, customerId);
+            ps.setString(7, ownerUsername);
+            ps.setString(8, ownerUsername);
+            return ps.executeUpdate();
+        }
+    }
+
+    enum SortBy { ID, NAME }
+
+    ListResult<Customer> listCustomers(String q, String ownerUsername, SortBy sortBy,
+                                       int limit, int offset) throws SQLException {
+        String like = (q == null || q.isEmpty()) ? null : "%" + q + "%";
+        String orderBy = sortBy == SortBy.NAME
+                ? " ORDER BY last_name, first_name, customer_id"
+                : " ORDER BY customer_id";
+        try (Connection c = ds.getConnection()) {
+            long total;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT COUNT(*) FROM " + TABLE
+                            + " WHERE is_current AND first_name IS NOT NULL"
+                            + "   AND (CAST(? AS TEXT) IS NULL"
+                            + "        OR first_name ILIKE ? OR last_name ILIKE ? OR address ILIKE ?)"
+                            + "   AND (CAST(? AS TEXT) IS NULL OR username = ?)")) {
+                ps.setString(1, like);
+                ps.setString(2, like);
+                ps.setString(3, like);
+                ps.setString(4, like);
+                ps.setString(5, ownerUsername);
+                ps.setString(6, ownerUsername);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    total = rs.getLong(1);
+                }
+            }
+            List<Customer> rows = new ArrayList<>();
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT customer_id, first_name, last_name, address, age FROM " + TABLE
+                            + " WHERE is_current AND first_name IS NOT NULL"
+                            + "   AND (CAST(? AS TEXT) IS NULL"
+                            + "        OR first_name ILIKE ? OR last_name ILIKE ? OR address ILIKE ?)"
+                            + "   AND (CAST(? AS TEXT) IS NULL OR username = ?)"
+                            + orderBy + " LIMIT ? OFFSET ?")) {
+                ps.setString(1, like);
+                ps.setString(2, like);
+                ps.setString(3, like);
+                ps.setString(4, like);
+                ps.setString(5, ownerUsername);
+                ps.setString(6, ownerUsername);
+                ps.setInt(7, limit);
+                ps.setInt(8, offset);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        rows.add(new Customer(
+                                rs.getLong(1), rs.getString(2), rs.getString(3),
+                                rs.getString(4), (Integer) rs.getObject(5)));
+                    }
+                }
+            }
+            return new ListResult<>(rows, total);
+        }
+    }
+
+    // ---- validation helpers -------------------------------------------------
+
+    static Response validateUpdate(Customer body) {
+        if (body == null
+                || (body.firstName() == null && body.lastName() == null
+                        && body.address() == null && body.age() == null)) {
+            return bad("At least one of firstName, lastName, address, age must be supplied");
+        }
+        if (body.firstName() != null && body.firstName().isEmpty()) return bad("firstName must be non-empty");
+        if (body.lastName() != null && body.lastName().isEmpty())   return bad("lastName must be non-empty");
+        if (body.age() != null && (body.age() < 0 || body.age() > 150)) return bad("age must be between 0 and 150");
+        return null;
     }
 
     private static Response bad(String msg) {

@@ -13,6 +13,7 @@ Base URLs — internal LAN (dev):
 - `https://hal9000:8181/restdemo/api/inventory`
 - `https://hal9000:8181/restdemo/api/customer`
 - `https://hal9000:8181/restdemo/api/orders`
+- `https://hal9000:8181/restdemo/api/user`
 - `https://hal9000:8181/restdemo/api/login`, `/api/logout`, and `/api/me/*` — session-backed
 - `https://hal9000:8181/restdemo/{login,landing,customer-orders,new-order,add-customer,maintenance,password,inventory,customers}.html` — web UI
 
@@ -25,8 +26,8 @@ HTTP on `:8080` still binds but every path is marked `CONFIDENTIAL` in
 before any auth check or body is served. The JSESSIONID cookie carries
 `Secure; HttpOnly`, so the browser won't send it over plaintext.
 
-The three CRUD APIs require **BASIC auth** against GlassFish's file realm
-(role `inventory-user`). `/api/health`, `/openapi.json`, the login
+The four CRUD APIs (inventory, customer, orders, user) require **BASIC
+auth** against GlassFish's file realm (role `inventory-user`). `/api/health`, `/openapi.json`, the login
 endpoint, the `/api/me/*` session API, and the HTML pages stay open at
 the container level — `/api/me/*` does its own session-based auth
 check, and a servlet filter (`SessionAuthFilter`) redirects the
@@ -396,6 +397,63 @@ Same `{"message": "..."}` shape as the other resources:
 | 409    | `/update`, `/ship`, `/cancel` on an order in an incompatible state. Body carries a specific reason, e.g. `"Order 1 already shipped; cannot be shipped"` or `"Order 1 is cancelled; cannot be updated"`. |
 | 500    | Unmapped `SQLException`.                                                                                 |
 
+## User resource
+
+Fourth CRUD domain, same append-only pattern as inventory and customer.
+Base URL `http://hal9000:8080/restdemo/api/user`, same BASIC-auth gate
+(`inventory-user` role) as the others. Backed by the existing
+`"REST".users` table (see [Data model](#data-model-3) below). Supporting
+record classes live alongside the resource: `User`, `UserCreate`,
+`UserUpdate`, `UserSnapshot`, `UserHistoryEntry`, `UserHistoryResponse`.
+
+Passwords are **MD5-hashed by the server** on `add`/`update` (same hash
+as the login flow); the API accepts and returns cleartext only on
+write — reads never surface the password column.
+
+### Endpoints
+
+| Method | Path                 | Request body       | 200 body              | Notes                                                               |
+|--------|----------------------|--------------------|-----------------------|---------------------------------------------------------------------|
+| POST   | `/add`               | `UserCreate`       | `User`                | `username`/`password` required and non-blank; `superuser` optional (default `false`). 409 `"username '<name>' already exists"` if the current unique index is already taken. |
+| GET    | `/get`               | —                  | `[User]`              | Current, non-deleted rows; `?q` ILIKEs on `username`; `?limit` in `[1, 1000]` (default `100`); `?offset` ≥ 0 (default `0`); `X-Total-Count` header. Password column is never returned. |
+| GET    | `/get_deleted`       | —                  | `[UserSnapshot]`      | All `is_current` rows; deleted rows reconstruct `username`/`superuser` from `previous_value` with `"deleted": true`. |
+| PUT    | `/update/{userId}`   | `UserUpdate`       | `Message`             | Any subset of `username`, `password`, `superuser`. Nulls = unchanged. 409 on username collision. 404 if no current row. |
+| DELETE | `/delete/{userId}`   | —                  | `Message`             | Soft delete — appends `op=delete` with `username`/`password` NULL and a JSON snapshot in `previous_value`. |
+| POST   | `/restore/{userId}`  | —                  | `Message`             | Reinstates the most recent delete row by expanding its JSON snapshot. 409 if a current user with that username already exists. |
+| GET    | `/history/{userId}`  | —                  | `UserHistoryResponse` | All rows for the user, in insert order; password column is **not** included. |
+
+Response shapes:
+
+```json
+User                { "userId": 1, "username": "Steve", "superuser": true }
+UserCreate          { "username": "Alice", "password": "s3cret", "superuser": false }
+UserUpdate          { "username": null, "password": "new-pw", "superuser": null }
+UserSnapshot        { "userId": 1, "username": "Steve", "superuser": true, "deleted": false }
+UserHistoryEntry    { "seq": 1, "at": "...", "op": "add", "previousValue": null,
+                      "username": "Steve", "superuser": true, "changedBy": "alice" }
+```
+
+### Error codes
+
+| Status | When                                                                       |
+|--------|----------------------------------------------------------------------------|
+| 400    | Bean Validation on `/add` (`username`/`password` blank); `/update` with no fields, blank `username`, blank `password`; pagination out-of-range on `/get`. |
+| 401    | Missing or wrong BASIC credentials.                                        |
+| 404    | No current row with the given `userId`; `/restore` target not currently deleted. |
+| 409    | Username collision on `/add`, `/update`, or `/restore` (partial unique index violated). |
+| 500    | Unmapped `SQLException`.                                                   |
+
+### Service layer
+
+`UserResource` exposes package-private helpers (`addUser`, `listUsers`,
+`updateUser`, `changePassword`) that are the single source of truth for
+`"REST".users` SQL. The session-backed `POST /api/me/password` endpoint
+(in `MyCustomers`) calls `UserResource.changePassword(username,
+currentPassword, newPassword)` instead of running its own SQL — one
+verify-and-rotate code path across the whole app. `Customers.java`
+mirrors this with `addCustomer` / `updateCustomer` / `listCustomers`
+helpers that `MyCustomers` uses for its create/update/details flows.
+
 ## Users and session login
 
 A fourth table plus a parallel auth flow. The three CRUD APIs still sit
@@ -665,12 +723,12 @@ JSESSIONID cookie carries `Secure; HttpOnly`.
 
 ## Authentication
 
-`/api/inventory/*`, `/api/customer/*`, and `/api/orders/*` are all
-protected by **BASIC auth** against GlassFish's built-in **file
-realm**, under the same `inventory-user` role. Config is in three
-files:
+`/api/inventory/*`, `/api/customer/*`, `/api/orders/*`, and
+`/api/user/*` are all protected by **BASIC auth** against GlassFish's
+built-in **file realm**, under the same `inventory-user` role. Config
+is in three files:
 
-- `src/main/webapp/WEB-INF/web.xml` declares three `<security-constraint>`
+- `src/main/webapp/WEB-INF/web.xml` declares four `<security-constraint>`
   blocks (one per URL pattern) sharing the `inventory-user` role, plus
   the BASIC login config pointing at the `file` realm.
 - `src/main/webapp/WEB-INF/glassfish-web.xml` maps file-realm group

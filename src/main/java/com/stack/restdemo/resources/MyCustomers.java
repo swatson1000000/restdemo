@@ -4,7 +4,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -12,6 +11,7 @@ import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
 import jakarta.ejb.EJB;
+import jakarta.inject.Inject;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 import jakarta.ws.rs.Consumes;
@@ -34,7 +34,6 @@ public class MyCustomers {
     private static final String CUSTOMER = "\"REST\".customer";
     private static final String ORDERS = "\"REST\".orders";
     private static final String INVENTORY = "\"REST\".inventory";
-    private static final String USERS = "\"REST\".users";
 
     @Resource(lookup = "jdbc/steve")
     private DataSource ds;
@@ -42,11 +41,25 @@ public class MyCustomers {
     @EJB
     private Shipped shippedNotifier;
 
+    @Inject
+    private Customers customersResource;
+
+    @Inject
+    private UserResource usersResource;
+
     @Context
     private HttpServletRequest request;
 
     void setDataSource(DataSource ds) {
         this.ds = ds;
+    }
+
+    void setCustomers(Customers customers) {
+        this.customersResource = customers;
+    }
+
+    void setUsers(UserResource users) {
+        this.usersResource = users;
     }
 
     void setRequest(HttpServletRequest request) {
@@ -169,13 +182,6 @@ public class MyCustomers {
         }
     }
 
-    private static final String CUSTOMER_SNAPSHOT_JSON =
-            "json_build_object("
-                    + "'first_name', first_name,"
-                    + "'last_name', last_name,"
-                    + "'address', address,"
-                    + "'age', age)::text";
-
     @GET
     @Path("customers/details")
     @Produces(MediaType.APPLICATION_JSON)
@@ -191,42 +197,18 @@ public class MyCustomers {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(new Message("offset must be >= 0")).build();
         }
-        List<MyCustomerDetails> rows = new ArrayList<>();
-        try (Connection c = ds.getConnection()) {
-            long total;
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT COUNT(*) FROM " + CUSTOMER
-                            + " WHERE is_current AND first_name IS NOT NULL AND username = ?")) {
-                ps.setString(1, username);
-                try (ResultSet rs = ps.executeQuery()) {
-                    rs.next();
-                    total = rs.getLong(1);
-                }
-            }
-            StringBuilder sql = new StringBuilder(
-                    "SELECT customer_id, first_name, last_name, address, age FROM " + CUSTOMER
-                            + " WHERE is_current AND first_name IS NOT NULL AND username = ?"
-                            + " ORDER BY last_name, first_name, customer_id");
-            if (limit != null)  sql.append(" LIMIT ").append(limit);
-            if (offset != null) sql.append(" OFFSET ").append(offset);
-            try (PreparedStatement ps = c.prepareStatement(sql.toString())) {
-                ps.setString(1, username);
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        int age = rs.getInt("age");
-                        rows.add(new MyCustomerDetails(
-                                rs.getLong("customer_id"),
-                                rs.getString("first_name"),
-                                rs.getString("last_name"),
-                                rs.getString("address"),
-                                rs.wasNull() ? null : age));
-                    }
-                }
-            }
-            return Response.ok(rows)
-                    .header("X-Total-Count", total)
-                    .header("X-Logged-In-As", username).build();
+        int effectiveLimit  = limit  == null ? 1000 : limit;
+        int effectiveOffset = offset == null ? 0    : offset;
+        Customers.ListResult<Customer> result = customersResource.listCustomers(
+                null, username, Customers.SortBy.NAME, effectiveLimit, effectiveOffset);
+        List<MyCustomerDetails> rows = new ArrayList<>(result.rows.size());
+        for (Customer c : result.rows) {
+            rows.add(new MyCustomerDetails(c.customerId(), c.firstName(),
+                    c.lastName(), c.address(), c.age()));
         }
+        return Response.ok(rows)
+                .header("X-Total-Count", result.total)
+                .header("X-Logged-In-As", username).build();
     }
 
     @POST
@@ -252,25 +234,9 @@ public class MyCustomers {
                     .entity(new Message("age must be in [0, 150]")).build();
         }
         String trimmedAddress = (address == null || address.isBlank()) ? null : address;
-        try (Connection c = ds.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "INSERT INTO " + CUSTOMER
-                             + " (first_name, last_name, address, age,"
-                             + "  previous_value, op, changed_by, username)"
-                             + " VALUES (?, ?, ?, ?, NULL, 'add', ?, ?)"
-                             + " RETURNING customer_id")) {
-            ps.setString(1, firstName);
-            ps.setString(2, lastName);
-            ps.setString(3, trimmedAddress);
-            ps.setInt(4, age);
-            ps.setString(5, username);
-            ps.setString(6, username);
-            try (ResultSet rs = ps.executeQuery()) {
-                rs.next();
-                long customerId = rs.getLong(1);
-                return Response.ok(new Message("Customer " + customerId + " created")).build();
-            }
-        }
+        long customerId = customersResource.addCustomer(
+                firstName, lastName, trimmedAddress, age, username, username);
+        return Response.ok(new Message("Customer " + customerId + " created")).build();
     }
 
     @PUT
@@ -302,35 +268,14 @@ public class MyCustomers {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(new Message("age must be in [0, 150]")).build();
         }
-        try (Connection c = ds.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "INSERT INTO " + CUSTOMER
-                             + " (customer_id, first_name, last_name, address, age,"
-                             + "  previous_value, op, changed_by, username)"
-                             + " SELECT customer_id,"
-                             + "        COALESCE(?, first_name),"
-                             + "        COALESCE(?, last_name),"
-                             + "        COALESCE(?, address),"
-                             + "        COALESCE(?, age),"
-                             + "        " + CUSTOMER_SNAPSHOT_JSON + ","
-                             + "        'update', ?, username"
-                             + " FROM " + CUSTOMER
-                             + " WHERE is_current AND first_name IS NOT NULL"
-                             + "   AND customer_id = ? AND username = ?")) {
-            ps.setString(1, firstName);
-            ps.setString(2, lastName);
-            ps.setString(3, address);
-            if (age == null) ps.setNull(4, Types.INTEGER); else ps.setInt(4, age);
-            ps.setString(5, username);
-            ps.setLong(6, customerId);
-            ps.setString(7, username);
-            if (ps.executeUpdate() == 0) {
-                return Response.status(Response.Status.NOT_FOUND)
-                        .entity(new Message("customer " + customerId
-                                + " not owned by " + username)).build();
-            }
-            return Response.ok(new Message("customer " + customerId + " updated")).build();
+        int rows = customersResource.updateCustomer(
+                customerId, firstName, lastName, address, age, username, username);
+        if (rows == 0) {
+            return Response.status(Response.Status.NOT_FOUND)
+                    .entity(new Message("customer " + customerId
+                            + " not owned by " + username)).build();
         }
+        return Response.ok(new Message("customer " + customerId + " updated")).build();
     }
 
     @GET
@@ -781,32 +726,11 @@ public class MyCustomers {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(new Message("newPassword must differ from currentPassword")).build();
         }
-        try (Connection c = ds.getConnection()) {
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT 1 FROM " + USERS
-                            + " WHERE is_current AND username = ? AND password = md5(?)")) {
-                ps.setString(1, username);
-                ps.setString(2, currentPassword);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (!rs.next()) {
-                        return Response.status(Response.Status.UNAUTHORIZED)
-                                .entity(new Message("current password is incorrect")).build();
-                    }
-                }
-            }
-            try (PreparedStatement ps = c.prepareStatement(
-                    "INSERT INTO " + USERS
-                            + " (user_id, username, password, previous_value, op, changed_by, superuser)"
-                            + " SELECT user_id, username, md5(?), password, 'update', ?, superuser"
-                            + " FROM " + USERS
-                            + " WHERE is_current AND username = ?")) {
-                ps.setString(1, newPassword);
-                ps.setString(2, username);
-                ps.setString(3, username);
-                ps.executeUpdate();
-            }
-            return Response.ok(new Message("password updated")).build();
+        if (usersResource.changePassword(username, currentPassword, newPassword) == 0) {
+            return Response.status(Response.Status.UNAUTHORIZED)
+                    .entity(new Message("current password is incorrect")).build();
         }
+        return Response.ok(new Message("password updated")).build();
     }
 
     private Response orderConflictOrNotFound(Connection c, String username, long orderId,
