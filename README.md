@@ -6,15 +6,24 @@ history pattern; **orders** (linking customers to inventory items) is
 mutable with audit columns and state-transition endpoints. A fourth
 table, **users**, drives a parallel form-based login flow and a small
 web UI. Deployed to GlassFish 8 on `hal9000:8080`; all data lives in
-schema `"STEVE"` on Postgres 17.
+schema `"REST"` on Postgres 19 running on `deepthought:5432`.
 
-Base URLs:
+Base URLs — internal LAN (dev):
 
-- `http://hal9000:8080/restdemo/api/inventory`
-- `http://hal9000:8080/restdemo/api/customer`
-- `http://hal9000:8080/restdemo/api/orders`
-- `http://hal9000:8080/restdemo/api/login`, `/api/logout`, and `/api/me/*` — session-backed
-- `http://hal9000:8080/restdemo/{login,landing,customer-orders,new-order}.html` — web UI
+- `https://hal9000:8181/restdemo/api/inventory`
+- `https://hal9000:8181/restdemo/api/customer`
+- `https://hal9000:8181/restdemo/api/orders`
+- `https://hal9000:8181/restdemo/api/login`, `/api/logout`, and `/api/me/*` — session-backed
+- `https://hal9000:8181/restdemo/{login,landing,customer-orders,new-order,add-customer,maintenance,password,inventory,customers}.html` — web UI
+
+Public URL (DuckDNS → router WAN:443 → hal9000:8181; Let's Encrypt cert):
+
+- `https://swatson-home.duckdns.org/restdemo/...`
+
+HTTP on `:8080` still binds but every path is marked `CONFIDENTIAL` in
+`web.xml`, so plaintext requests get a `302` to the matching HTTPS URL
+before any auth check or body is served. The JSESSIONID cookie carries
+`Secure; HttpOnly`, so the browser won't send it over plaintext.
 
 The three CRUD APIs require **BASIC auth** against GlassFish's file realm
 (role `inventory-user`). `/api/health`, `/openapi.json`, the login
@@ -36,7 +45,7 @@ renames, edits, and soft-deletes) is recoverable from
 
 ## Data model
 
-Table `"STEVE".inventory`:
+Table `"REST".inventory`:
 
 | column           | type          | notes                                      |
 |------------------|---------------|--------------------------------------------|
@@ -207,7 +216,7 @@ BASIC-auth gate (`inventory-user` role) as inventory.
 
 ### Data model
 
-Table `"STEVE".customer`:
+Table `"REST".customer`:
 
 | column           | type         | notes                                                               |
 |------------------|--------------|---------------------------------------------------------------------|
@@ -312,7 +321,7 @@ same pattern as `InventorySchema` / `CustomerSchema`.
 
 ### Data model
 
-Table `"STEVE".orders`:
+Table `"REST".orders`:
 
 | column          | type           | notes                                                                       |
 |-----------------|----------------|-----------------------------------------------------------------------------|
@@ -397,7 +406,7 @@ browser session can drive them without triggering a BASIC prompt.
 
 ### Data model
 
-Table `"STEVE".users` (created by `UserSchema.java`):
+Table `"REST".users` (created by `UserSchema.java`):
 
 | column           | type         | notes                                              |
 |------------------|--------------|----------------------------------------------------|
@@ -410,15 +419,20 @@ Table `"STEVE".users` (created by `UserSchema.java`):
 | `changed_at`     | timestamptz  | NOT NULL DEFAULT `now()`                           |
 | `is_current`     | boolean      | NOT NULL DEFAULT `false`; TRUE on exactly one row per `user_id` |
 | `changed_by`     | text         | NOT NULL DEFAULT `'anonymous'`                     |
+| `superuser`      | boolean      | NOT NULL DEFAULT FALSE. Added via idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`. Carried forward on every append-only user row (password changes, etc.) so the current flag survives rotations. |
 
 - **Partial unique index** on `(username) WHERE is_current` — one live
   user per login name.
 - **Trigger `users_make_current`** mirrors `inv_make_current` /
   `cust_make_current`: fills in `user_id`, flips the prior current row
   for the same `user_id` off, sets the new row current.
-- **Seed**: a single user `Steve` with `password = md5('chicag0')`
-  (`2c4ef3ea6ff6c0650a67b78b5873319c`) is inserted at schema init
-  unless a current `Steve` already exists.
+- **Seed**: `Steve` (`password = md5('chicag0')`, `superuser = TRUE`)
+  and `Molly` (`password = md5('chicag0')`, `superuser = FALSE`) are
+  inserted at schema init unless a current row by that name already
+  exists. The seed also includes a one-time idempotent append-only
+  "elevation" insert that flips `Steve.superuser` from `FALSE` to
+  `TRUE` on upgrade (catches the case where Steve existed before the
+  column was added).
 
 `CustomerSchema.java` also seeds 20 random current customers to `Steve`
 once (idempotent: wrapped in a PL/pgSQL `DO` block gated on
@@ -433,9 +447,10 @@ once (idempotent: wrapped in a PL/pgSQL `DO` block gated on
 - Password is MD5'd and compared to the stored hash
   (`password = md5(?)` style).
 - On success, any existing session is invalidated, a fresh
-  `HttpSession` is created, `username` is stored as a session
-  attribute, and the session id is returned as `sessionKey`. A
-  `JSESSIONID` cookie is set with `Path=/restdemo; HttpOnly`.
+  `HttpSession` is created, and two attributes are stored on it:
+  `username` (string) and `superuser` (boolean, read from the users
+  row). The session id is returned as `sessionKey`. A `JSESSIONID`
+  cookie is set with `Path=/restdemo; HttpOnly`.
 - 400 if `username` or `password` is missing/blank.
 - 401 `{"message":"invalid username or password"}` on any mismatch.
 
@@ -468,14 +483,19 @@ down to what the logged-in user owns.
 
 | Method | Path                                           | Request body     | 200 body        | Notes                                                                 |
 |--------|------------------------------------------------|------------------|-----------------|-----------------------------------------------------------------------|
-| GET    | `/api/me/customers`                            | —                | `[MyCustomer]`  | The caller's customers. LEFT JOINs orders for per-customer `orderCount`, `pendingCount`, `shippedCount`, and `cancelledCount` (computed with `COUNT(...) FILTER (...)`; the three filtered counts partition `orderCount`). Ordered by `last_name, first_name, customer_id`. `X-Logged-In-As` response header. |
-| GET    | `/api/me/customers/{customerId}/orders`        | —                | `[MyOrder]`     | Ownership-checked. LEFT JOINs `inventory` for `itemName` (NULL if the item has been deleted). `X-Customer-Name` response header carries `"<first> <last>"`. 404 if the customer is not the caller's. |
-| GET    | `/api/me/items`                                | —                | `[MyItem]`      | All current, non-deleted inventory rows, ordered by `product`. Used by the `new-order.html` picker. |
+| POST   | `/api/me/customers`                            | form: `firstName`, `lastName`, `address`, `age` | `Message` | Session-gated create. Inserts a new customer owned by the session user (`username = session user`, `changed_by = session user`, `op = 'add'`). `firstName`/`lastName` required and non-blank; `age` required in `[0, 150]`; `address` optional (blank → stored as NULL). Response is `Message` carrying the new id (`"Customer N created"`). Used by `add-customer.html`. |
+| GET    | `/api/me/customers/details`                    | —                | `[MyCustomerDetails]` | Session-gated paginated view used by `customers.html`. Returns `customerId`, `firstName`, `lastName`, `address`, `age` for every current, non-deleted customer owned by the session user, ordered by `last_name, first_name, customer_id`. Optional `?limit` (`[1, 1000]`) and `?offset` (`>= 0`); `X-Total-Count` header carries the full owned count; `X-Logged-In-As` carries the username. |
+| PUT    | `/api/me/customers/{customerId}`               | form: `firstName`, `lastName`, `address`, `age` | `Message` | Session-gated, ownership-gated, **superuser-gated** partial update. 403 `"superuser privilege required"` when the session's `superuser` attribute is `false` (e.g. Molly). At least one field is required; blank `firstName`/`lastName` → 400; `age ∉ [0, 150]` → 400. Appends an `op=update` customer row via the same `COALESCE(?, col)` pattern as `/api/customer/update/{id}`, with the pre-update JSON snapshot in `previous_value`, `changed_by = session user`, and `username` carried forward. 404 if `customerId` is not owned by the session user. |
+| GET    | `/api/me/customers`                            | —                | `[MyCustomer]`  | The caller's customers. Also emits an `X-Superuser: true\|false` response header, read from the session attribute set at login. Used by `maintenance.html` to decide whether to show the Inventory and Customers tiles. LEFT JOINs orders for per-customer `orderCount`, `pendingCount`, `shippedCount`, and `cancelledCount` (computed with `COUNT(...) FILTER (...)`; the three filtered counts partition `orderCount`). Ordered by `last_name, first_name, customer_id`. `X-Logged-In-As` response header. |
+| GET    | `/api/me/customers/{customerId}/orders`        | —                | `[MyOrder]`     | Ownership-checked. LEFT JOINs `inventory` for `itemName` and `inStock` (both NULL if the item has been deleted; `inStock` is the current inventory quantity otherwise). `X-Customer-Name` response header carries `"<first> <last>"`. 404 if the customer is not the caller's. |
+| GET    | `/api/me/items`                                | —                | `[MyItem]`      | All current, non-deleted inventory rows, ordered by `product`. Optional `?limit` (`[1, 1000]`) and `?offset` (`>= 0`) query parameters page the result; the unpaginated count is returned in the `X-Total-Count` header. Used by `new-order.html` (unpaginated) and `inventory.html` (20/page). |
+| PUT    | `/api/me/items/{itemId}/quantity`              | form: `quantity` | `Message`       | Session-gated, **superuser-gated**. 403 `"superuser privilege required"` for non-superusers. Appends an `op=update` inventory row with the new `quantity` (product/price carried forward, `changed_by = session user`); the `inv_make_current` trigger flips `is_current`. 400 on `quantity < 0` or missing; 404 if no current, non-deleted row matches `itemId`. |
 | POST   | `/api/me/customers/{customerId}/orders`        | form: `itemId`, `quantity` | `Message` | Owner-gated order create. 400 if `itemId`/`quantity < 1` or the item does not exist; 404 if the customer is not yours. `changed_by` = session username. Response is `Message` carrying the new order id (`"Order N created"`). |
 | PUT    | `/api/me/orders/{orderId}/quantity`            | form: `quantity` | `Message`       | 400 if `quantity < 1`. Owner-gated; 404 if the order's customer is not yours, 409 if it is already shipped or cancelled. |
-| POST   | `/api/me/orders/{orderId}/ship`                | optional `?shipQuantity=N` | `Message`       | Transactional. Owner-gated. Verifies the order is pending, locks the order and the current inventory row, decrements inventory by the ship quantity (appends an `op=update` inventory row carrying product/price forward), then flips `date_shipped = now()`. Without `shipQuantity`: ships the full order quantity. Returns 409 `ShipConflict` `{"message","available","ordered"}` if stock is 0, less than the ordered quantity, or if the inventory item has been deleted — the caller can retry with `?shipQuantity=N` ≤ `available`. With `shipQuantity`: also updates `orders.quantity` to `N` before shipping. 400 if `shipQuantity < 1` or `shipQuantity > orderQty`; 404 if not yours; 409 if already shipped/cancelled. |
+| POST   | `/api/me/orders/{orderId}/ship`                | optional `?shipQuantity=N`, optional `?balanceAsNewOrder=true` | `Message`       | Transactional. Owner-gated. Verifies the order is pending, locks the order and the current inventory row, decrements inventory by the ship quantity (appends an `op=update` inventory row carrying product/price forward), then flips `date_shipped = now()`. Without `shipQuantity`: ships the full order quantity. Returns 409 `ShipConflict` `{"message","available","ordered"}` if stock is 0, less than the ordered quantity, or if the inventory item has been deleted — the caller can retry with `?shipQuantity=N` ≤ `available`. With `shipQuantity`: also updates `orders.quantity` to `N` before shipping. If `balanceAsNewOrder=true` is also set and `N < orderQty`, inserts a new pending orders row (same `customer_id`, `item_id`, `quantity = orderQty - N`, `changed_by = session user`) inside the same transaction and appends `"; balance of K queued as order M"` to the response message. 400 if `shipQuantity < 1` or `shipQuantity > orderQty`; 404 if not yours; 409 if already shipped/cancelled. |
 | POST   | `/api/me/orders/{orderId}/cancel`              | —                | `Message`       | Flips `cancelled = TRUE`. Owner-gated; 404 / 409 as above.            |
 | POST   | `/api/me/orders/{orderId}/uncancel`            | —                | `Message`       | Flips `cancelled = FALSE`. Owner-gated; 404 if not yours, 409 `"order N is not cancelled"` if the order is already pending or shipped. |
+| POST   | `/api/me/password`                             | form: `currentPassword`, `newPassword` | `Message` | Changes the session user's password. Validates `currentPassword` against the current `users.password` (`password = md5(?)`), then appends an `op=update` users row with the new MD5. 400 if either field is blank or `newPassword == currentPassword`; 401 `"current password is incorrect"` on mismatch. The `is_current` flip is handled by the `users_make_current` trigger. |
 
 Response shapes:
 
@@ -483,8 +503,10 @@ Response shapes:
 MyCustomer    { "customerId": 4, "firstName": "Richard", "lastName": "Taylor",
                 "orderCount": 3, "pendingCount": 2, "shippedCount": 1,
                 "cancelledCount": 0 }
+MyCustomerDetails { "customerId": 4, "firstName": "Richard", "lastName": "Taylor",
+                    "address": "123 Oak St", "age": 42 }
 MyOrder       { "orderId": 12, "itemId": 138, "itemName": "2x6x8 SPF",
-                "quantity": 7,
+                "quantity": 7, "inStock": 23,
                 "dateOrdered": "2026-11-21T02:51:04Z",
                 "dateShipped": "2026-11-24T02:51:04Z",
                 "cancelled": false }
@@ -512,33 +534,134 @@ ShipConflict  { "message": "only 3 100ft Garden Hose in inventory (ordered 10)",
 
 ### Web UI
 
-Four static pages served from the WAR root. `login.html` is open;
-`landing.html`, `customer-orders.html`, and `new-order.html` are
-server-side gated by `SessionAuthFilter` — any request without a
-`JSESSIONID`-backed session returns `302 → login.html` before the file
-is served. The pages additionally handle a 401 from `/api/me/*`
+Nine static pages served from the WAR root. `login.html` is open;
+`landing.html`, `customer-orders.html`, `new-order.html`,
+`add-customer.html`, `maintenance.html`, `password.html`,
+`inventory.html`, and `customers.html` are server-side gated by
+`SessionAuthFilter` — any request without a `JSESSIONID`-backed session
+returns `302 → login.html` before the file is served. The pages additionally handle a 401 from `/api/me/*`
 in-browser by setting `window.location.href = 'login.html'`, which
 covers the case where the session expires mid-page.
 
 | URL                                                  | Purpose                                                              |
 |------------------------------------------------------|----------------------------------------------------------------------|
 | `http://hal9000:8080/restdemo/login.html`            | UserName / Password form. POSTs form-encoded to `/api/login`. Redirects to `landing.html` on success. |
-| `http://hal9000:8080/restdemo/landing.html`          | Session user's customer list. Just above the table: three client-side checkboxes — **pending orders**, **shipped orders**, and **cancelled orders**, all checked by default. Checkbox state is persisted in `localStorage` under the key `landing.filters` (JSON `{pending,shipped,cancelled}`) so the choice survives navigation to `customer-orders.html` / `new-order.html` and back, and across tab reloads. The logout button clears `landing.filters` before redirecting, so a subsequent login starts fresh. Every customer stays visible regardless of checkbox state. The checkboxes do two things: (1) toggle which count fragment appears in each row's Orders cell — each of `N pending`, `M shipped`, `K cancelled` is included only when its checkbox is checked AND its count is `> 0` (so zero-count fragments never render, and a customer with only shipped orders reads `View orders — 3 shipped`); when nothing qualifies, the cell shows just the `View orders` link (or `No orders` for `orderCount == 0`); (2) rows that match any checked box — i.e. `(pending checked AND pendingCount > 0) OR (shipped checked AND shippedCount > 0) OR (cancelled checked AND cancelledCount > 0)` — get a yellow background (`#fef9c3`, hover `#fef08a`) to call them out. Columns: **Name** in `Lastname, Firstname` format; **Orders** — a `View orders` link to `customer-orders.html?customerId=X` followed by `— P pending, S shipped, K cancelled` where each fragment is included only when its checkbox is checked AND its count is `> 0`; a customer with `orderCount == 0` shows a muted `No orders`; **Actions** — a per-row **New order** button linking to `new-order.html?customerId=X`. Bottom **Log out** button POSTs to `/api/logout` and navigates to `login.html` (navigates even if the POST fails, so a broken network still gets the user out). |
-| `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. **Ship** confirms, calls `/api/me/orders/{id}/ship`; on a 409 `ShipConflict` with `available > 0` prompts "Only N in inventory (ordered M). Ship N instead?" and retries with `?shipQuantity=N`; on `available == 0` alerts "Cannot ship… none in inventory." Defaults to **pending only**; the full result set is kept client-side and re-rendered. Count line reads `N pending (M cancelled or shipped)` — the "M" count is all non-pending rows (shipped + cancelled). Bottom row: **← Back to My Customers** and a toggle button — **Show all orders (M cancelled or shipped)** (reveals shipped + cancelled rows) which flips to **Show pending only** when expanded. The toggle hides itself when there are no non-pending rows to reveal. |
+| `http://hal9000:8080/restdemo/landing.html`          | Session user's customer list. Just above the table: three client-side checkboxes — **pending orders**, **shipped orders**, and **cancelled orders**, all checked by default. Checkbox state is persisted in `localStorage` under the key `landing.filters` (JSON `{pending,shipped,cancelled}`) so the choice survives navigation to `customer-orders.html` / `new-order.html` and back, and across tab reloads. The logout button clears `landing.filters` before redirecting, so a subsequent login starts fresh. Every customer stays visible regardless of checkbox state. The checkboxes do two things: (1) toggle which count fragment appears in each row's Orders cell — each of `N pending`, `M shipped`, `K cancelled` is included only when its checkbox is checked AND its count is `> 0` (so zero-count fragments never render, and a customer with only shipped orders reads `View orders — 3 shipped`); when nothing qualifies, the cell shows just the `View orders` link (or `No orders` for `orderCount == 0`); (2) rows that match any checked box — i.e. `(pending checked AND pendingCount > 0) OR (shipped checked AND shippedCount > 0) OR (cancelled checked AND cancelledCount > 0)` — get a yellow background (`#fef9c3`, hover `#fef08a`) to call them out. Columns: **Name** in `Lastname, Firstname` format; **Orders** — a `View orders` link to `customer-orders.html?customerId=X` followed by `— P pending, S shipped, K cancelled` where each fragment is included only when its checkbox is checked AND its count is `> 0`; a customer with `orderCount == 0` shows a muted `No orders`; **Actions** — a per-row **New order** button linking to `new-order.html?customerId=X`. Just below the customer count line sits a green **Add New Customer** button that navigates to `add-customer.html`. Bottom row: **Log out** POSTs to `/api/logout` and navigates to `login.html` (navigates even if the POST fails, so a broken network still gets the user out); **Maintenance** navigates to `maintenance.html`. |
+| `http://hal9000:8080/restdemo/maintenance.html`      | Menu of maintenance tools. **Change password** is visible to every session user. **Inventory** and **Customers** tiles are rendered only when the `X-Superuser` header on `/api/me/customers` is `true`; non-superusers (e.g. Molly) see a small note "Inventory and Customer maintenance require superuser access." If the URL contains `?denied=1`, a yellow banner explains that the user was redirected back here from a superuser-only page. **← Back to My Customers** returns to `landing.html`. |
+| `http://hal9000:8080/restdemo/password.html`         | Change-password form. Three password inputs (**current**, **new**, **confirm new**); the UI rejects mismatched confirmations and new=current client-side, then POSTs form-encoded to `/api/me/password`. Success message is inline; 401 with `message != "not logged in"` renders inline (wrong current password); 401 `"not logged in"` redirects to `login.html`. Includes a **← Back to Maintenance** button. |
+| `http://hal9000:8080/restdemo/customers.html`        | Superuser-only; non-superusers landing here (via direct URL) are redirected to `maintenance.html?denied=1`. Paginated customer-maintenance view, 20 rows per page, scoped to the session user's customers. Columns: **ID**, **First name**, **Last name**, **Address**, **Age** — every non-ID cell is clickable and opens a `prompt()` to edit that single field. Client-side guards: blank `firstName`/`lastName` rejected, `age` must be integer in `[0, 150]`. Save PUTs to `/api/me/customers/{id}` with just the edited field; success message shown inline and the page reloads so the new value appears. Empty `address` cells display a muted `add address` hint. Pager mirrors `inventory.html` (Prev / Next / `page X of Y`). Includes a **← Back to Maintenance** button. |
+| `http://hal9000:8080/restdemo/inventory.html`        | Superuser-only; non-superusers are redirected to `maintenance.html?denied=1`. Paginated inventory view, 20 rows per page. Columns: **Product**, **Price**, **Quantity** (clickable → `prompt()` to edit; PUTs to `/api/me/items/{id}/quantity` with the new value). Pager with **← Prev** / **Next →** and a `page X of Y` indicator; counts line reads `N items; showing from–to`. Fetches use `cache: 'no-store'` so updates on other tabs are visible on reload. 401 redirects to `login.html`; validation errors (`quantity must be >= 0`) render inline. Includes a **← Back to Maintenance** button. |
+| `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit; followed by a muted `(N in stock)` hint — or `(item deleted)` when `inStock == null`), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. **Ship** confirms, calls `/api/me/orders/{id}/ship`; on a 409 `ShipConflict` with `available > 0` prompts "Only N in inventory (ordered M). Ship N now and queue a new pending order for the remaining K?" and retries with `?shipQuantity=N&balanceAsNewOrder=true` so the balance survives as its own pending order. On the partial-ship success path the response message is alerted and the page is hard-refreshed (`window.location.reload()`) so the new pending order is visible in the default "pending only" view. On `available == 0` alerts "Cannot ship… none in inventory." Defaults to **pending only**; the full result set is kept client-side and re-rendered. Count line reads `N pending (M cancelled or shipped)` — the "M" count is all non-pending rows (shipped + cancelled). Bottom row: **← Back to My Customers** and a toggle button — **Show all orders (M cancelled or shipped)** (reveals shipped + cancelled rows) which flips to **Show pending only** when expanded. The toggle hides itself when there are no non-pending rows to reveal. |
 | `http://hal9000:8080/restdemo/new-order.html`        | `?customerId=X`. Title is driven by `X-Customer-Name`. Item `<select>` populated from `/api/me/items` (`product ($price, N in stock)`), quantity input capped at the selected item's current stock (`<input max=N>`, re-synced on every dropdown change; stale values clamp down), **Create order** submit (disabled with "Selected item is out of stock." when stock is 0), and a **← Back to My Customers** button. The `/api/me/items` fetch uses `cache: 'no-store'` so each landing re-reads current stock. On success, redirects back to `landing.html`. The cap is UI-only — `/api/me/customers/{customerId}/orders` does not reject `quantity > stock`. |
+| `http://hal9000:8080/restdemo/add-customer.html`     | New-customer form linked from the **Add New Customer** button on `landing.html`. Fields: **First name**, **Last name**, **Address** (optional), **Age**. Client-side guards: `firstName`/`lastName` non-blank, `age` integer in `[0, 150]`. POSTs form-encoded to `/api/me/customers`; on 401 redirects to `login.html`; on other errors shows `data.message` inline. On success redirects to `landing.html` so the new row is visible. Any session user can create customers; the new row is owned by the session user (`username = session user`), so it surfaces in that user's `/api/me/customers`. |
+
+## Shipped-order email
+
+After a successful `/api/me/orders/{id}/ship` commit, `MyCustomers`
+calls `Shipped.sendShippedEmail(customerName, itemName, itemId,
+shippedQuantity, orderedQuantity, balanceOrderId, shippedAt)` (an
+`@Asynchronous @Stateless` EJB) which composes a plain-text
+`MimeMessage` and sends it to **swatson1000000@gmail.com**. When
+`shippedQuantity < orderedQuantity` the subject is prefixed with
+`Partial ` and the body adds a line noting the balance still owed
+("… will be shipped when the item is replenished"), including the
+new balance order id when one was created. The send is
+fire-and-forget — any `MessagingException` (bad credentials, DNS,
+timeout) is logged at `WARNING` and does not affect the shipped
+response the caller sees.
+
+Mail goes out through a GlassFish JNDI `mail-resource` named
+`mail/restdemo`:
+
+```sh
+GF=/usr/local/glassfish8/glassfish/bin/asadmin
+
+$GF create-mail-resource \
+    --mailhost smtp.gmail.com \
+    --mailuser swatson1000000@gmail.com \
+    --fromaddress swatson1000000@gmail.com \
+    --storeprotocol imap \
+    --transprotocol smtp \
+    --property mail.smtp.port=587:mail.smtp.auth=true:mail.smtp.starttls.enable=true:mail.smtp.ssl.trust=smtp.gmail.com \
+    mail/restdemo
+
+# Store the Gmail app password (16 lowercase chars, no spaces). The
+# name has dots so each must be backslash-escaped for asadmin set.
+$GF set 'resources.mail-resource.mail/restdemo.property.mail\.password=<16-char-app-pw>'
+```
+
+The resource ends up in `domain.xml`; `Shipped` injects it via
+`@Resource(lookup = "mail/restdemo") Session`, then pulls
+`mail.user` / `mail.password` from `session.getProperties()` and
+passes them to `Transport.connect(user, password)` — needed because
+GlassFish does not configure an `Authenticator` on the session.
+
+A regular Gmail password returns `534 5.7.9 Application-specific
+password required`; you must generate a 16-char app password at
+<https://myaccount.google.com/apppasswords> and store it via the
+`asadmin set` above.
 
 ## Deployment
 
 - GlassFish 8 at `/usr/local/glassfish8` (domain `domain1`). Systemd
   unit in `ops/glassfish.service`.
-- Postgres 17 on `hal9000:5432`. Database `STEVE` (uppercase, case
-  sensitive); schema `"STEVE"`. The JDBC pool is `jdbc/steve`.
-- Both services are enabled; manual control:
-  `systemctl {start,stop,restart} {postgresql-17,glassfish}`.
+- Postgres 19 on `deepthought:5432` (ported over from hal9000 Postgres 17
+  on 2026-12-02). Database `STEVE` (uppercase, case sensitive); schema
+  `"REST"`; role `Steve` (quoted, capital S) owns both. The GlassFish
+  JDBC pool `steve-pool` (resource `jdbc/steve`) reaches it over the
+  LAN via a firewalld rich rule allowing `192.168.1.0/24` to 5432/tcp.
+- Both services are enabled; manual control: `systemctl
+  {start,stop,restart} glassfish` on hal9000, `systemctl
+  {start,stop,restart} postgresql-19` on deepthought.
 - Liveness check:
-  `curl http://hal9000:8080/restdemo/api/health` (returns `{"status":"UP","db":"UP"}`).
+  `curl -sI https://swatson-home.duckdns.org/restdemo/api/health`
+  (HTTP/2 200 with a trusted cert chain). Internally:
+  `curl --cacert /etc/pki/tls/certs/ca-bundle.crt --resolve swatson-home.duckdns.org:8181:127.0.0.1 https://swatson-home.duckdns.org:8181/restdemo/api/health`
+  returns `{"status":"UP","db":"UP"}`.
 - API spec:
-  `curl http://hal9000:8080/restdemo/openapi.json` (static, hand-maintained; update it when adding or changing endpoints).
+  `curl https://swatson-home.duckdns.org/restdemo/openapi.json` (static,
+  hand-maintained; update it when adding or changing endpoints).
+
+## Public HTTPS
+
+Public hostname `swatson-home.duckdns.org` resolves to the home WAN IP
+(DuckDNS dynamic DNS). The router forwards WAN:443 → hal9000:8181, which
+is GlassFish's `http-listener-2` (TLS). Only :443 is forwarded; HTTP
+isn't reachable from outside the LAN.
+
+The TLS cert is from Let's Encrypt, issued via DNS-01 against DuckDNS
+using [acme.sh](https://github.com/acmesh-official/acme.sh) (installed
+to `~/.acme.sh` for user `swatson`). It lives in GlassFish's PKCS12
+keystore under alias `s1as`:
+
+- Keystore: `/usr/local/glassfish8/glassfish/domains/domain1/config/keystore.p12` (store password `changeit`)
+- Cert working copy: `~/.acme.sh/swatson-home.duckdns.org_ecc/`
+
+Renewal: `acme.sh`'s own cron
+(`30 4,10,16,22 * * *`) renews the cert as it approaches expiry, then
+invokes `~/.acme.sh/glassfish-deploy.sh` which rebuilds the PKCS12,
+reimports the `s1as` alias, and `sudo systemctl restart glassfish`.
+The deploy script requires passwordless `sudo` for `systemctl restart`.
+To force a run now:
+
+```sh
+~/.acme.sh/acme.sh --renew -d swatson-home.duckdns.org --ecc --force
+```
+
+To re-issue from scratch (needs the DuckDNS token):
+
+```sh
+export DuckDNS_Token='...'   # from duckdns.org
+~/.acme.sh/acme.sh --issue --dns dns_duckdns -d swatson-home.duckdns.org --server letsencrypt
+~/.acme.sh/acme.sh --install-cert -d swatson-home.duckdns.org --ecc \
+    --reloadcmd ~/.acme.sh/glassfish-deploy.sh
+```
+
+`web.xml` marks `/*` plus each of the three API URL patterns as
+`CONFIDENTIAL`, so plaintext requests get a `302` to the matching
+HTTPS URL. GlassFish's `http-listener-1` is configured with
+`redirect-port=8181` so the 302 points at the TLS listener. The
+JSESSIONID cookie carries `Secure; HttpOnly`.
 
 ## Authentication
 
@@ -566,49 +689,85 @@ BASIC-auth gates by extending the `<security-constraint>` blocks.
 
 ### Managing users
 
-Users live in the `file` realm. Create/list/delete via `asadmin`:
+Users live in the `file` realm. Create/update/list/delete via `asadmin`:
 
 ```sh
 GF=/usr/local/glassfish8/glassfish/bin/asadmin
 
-# Create alice in group 'inventory' (which maps to role inventory-user)
-PW=$(mktemp)
-echo "AS_ADMIN_USERPASSWORD=alice-pw-1" > "$PW"
-$GF --passwordfile "$PW" create-file-user --groups inventory alice
-rm -f "$PW"
+# Create or rotate alice's password (user in group 'inventory',
+# which maps to role inventory-user). Use update-file-user when the
+# user already exists; create-file-user otherwise.
+PW=$(mktemp); trap "rm -f $PW" EXIT
+read -rsp 'new password: ' NEW; echo "AS_ADMIN_USERPASSWORD=$NEW" > "$PW"
+$GF --passwordfile "$PW" update-file-user --groups inventory alice
 
 $GF list-file-users                          # all users in the file realm
 $GF list-file-groups --name alice            # groups alice is in
 $GF delete-file-user alice                   # remove
 ```
 
-The pre-provisioned demo users are `alice` (password `alice-pw-1`) and
-`bob` (password `bob-pw-1`), both in group `inventory`. They exist on
-the running GlassFish; re-run the asadmin commands above on any fresh
-install.
+The running server has `alice` and `bob` in group `inventory`. The
+passwords are **not** published in this README — they were rotated to
+random strings when the site was exposed to the public internet. The
+current values are in `/home/swatson/credentials-rotated-*.txt` on
+hal9000 (mode 0600). Rotate them again any time with the
+`update-file-user` snippet above.
 
 ### Calling an authed endpoint
 
+Replace `<alice-pw>` / `<bob-pw>` below with the current passwords.
+
 ```sh
 # Succeeds: alice has role inventory-user
-curl -u alice:alice-pw-1 http://hal9000:8080/restdemo/api/inventory/get
+curl -u alice:<alice-pw> https://swatson-home.duckdns.org/restdemo/api/inventory/get
 
 # 401: no credentials
-curl -i http://hal9000:8080/restdemo/api/inventory/get
+curl -i https://swatson-home.duckdns.org/restdemo/api/inventory/get
 
 # 401: wrong password
-curl -i -u alice:wrong-pw http://hal9000:8080/restdemo/api/inventory/get
+curl -i -u alice:wrong-pw https://swatson-home.duckdns.org/restdemo/api/inventory/get
 
 # The authenticated user is recorded in changed_by on each insert:
-curl -u bob:bob-pw-1 -X POST -H 'Content-Type: application/json' \
+curl -u bob:<bob-pw> -X POST -H 'Content-Type: application/json' \
      -d '{"product":"widget","quantity":5,"price":2.50}' \
-     http://hal9000:8080/restdemo/api/inventory/add
-curl -u alice:alice-pw-1 \
-     http://hal9000:8080/restdemo/api/inventory/history/widget
+     https://swatson-home.duckdns.org/restdemo/api/inventory/add
+curl -u alice:<alice-pw> \
+     https://swatson-home.duckdns.org/restdemo/api/inventory/history/widget
 # .entries[0].changedBy == "bob"
 ```
 
+Plaintext calls to `http://hal9000:8080/restdemo/api/inventory/*` 302
+to the HTTPS URL **before** the BASIC challenge, so credentials aren't
+accepted over the HTTP listener.
+
 ## Regression tests
+
+Two curl-driven end-to-end suites live alongside the Maven unit tests.
+
+### `session_regression.sh`
+
+Covers the session-backed endpoints: `/api/login`, `/api/me/password`
+(happy path + wrong-current + blank + same-as-current + unauth +
+post-change roll-back), the `MyOrder.inStock` field on
+`/api/me/customers/{id}/orders`, and `/api/me/orders/{id}/ship?shipQuantity=N&balanceAsNewOrder=true`
+(message + DB assertions on both the original shipped row and the new
+pending balance row).
+
+```sh
+./session_regression.sh                                    # default: hal9000, Steve/Chicag0
+SESSION_USER=Steve SESSION_PASS=Chicag0 ./session_regression.sh
+BASE=http://localhost:8080/restdemo ./session_regression.sh
+```
+
+Env vars: `BASE` (default `http://hal9000:8080/restdemo`),
+`SESSION_USER` (default `Steve`), `PASS` (default `Chicag0`),
+`NEW_PASS` (default `sess-regression-pw-1` — a throwaway password the
+script rotates to and back from). `SESSION_USER` is deliberately named
+to avoid clashing with the shell's built-in `$USER`. Requires `curl`
+and `jq`. The script leaves no persistent DB state: it rolls the
+password back and cancels the balance order it creates.
+
+### `inventory_regression.sh`
 
 `inventory_regression.sh` is a curl-driven end-to-end suite that covers
 both resources. Output is grouped under `=== Inventory tests ===` and
@@ -636,21 +795,29 @@ missing `customerId` on `update`/`delete`/`history`/`restore`,
 pagination and search on `/get`, and auth sanity against the customer
 base.
 
+The hard-coded defaults in `inventory_regression.sh` (plaintext
+`BASE=http://hal9000:8080/...` and the pre-rotation `alice-pw-1` /
+`bob-pw-1`) no longer work after TLS was enabled and passwords were
+rotated. Override `BASE` and `AUTH` every run:
+
 ```sh
-./inventory_regression.sh           # against hal9000:8080, auth as alice
-./inventory_regression.sh --clean   # TRUNCATE "STEVE".inventory and "STEVE".customer first
-BASE=http://localhost:8080/restdemo/api/inventory ./inventory_regression.sh
-AUTH=bob:bob-pw-1 ./inventory_regression.sh   # auth as bob instead
+BASE=https://swatson-home.duckdns.org/restdemo/api/inventory \
+AUTH=alice:<alice-pw> AUTH_ALT=bob:<bob-pw> \
+  ./inventory_regression.sh
+
+BASE=https://swatson-home.duckdns.org/restdemo/api/inventory \
+AUTH=alice:<alice-pw> AUTH_ALT=bob:<bob-pw> \
+  ./inventory_regression.sh --clean       # TRUNCATE first
 ```
 
 Env vars:
 
-| Var          | Default                                             | Purpose                                         |
+| Var          | Script default (stale)                              | Purpose                                         |
 |--------------|-----------------------------------------------------|-------------------------------------------------|
-| `BASE`       | `http://hal9000:8080/restdemo/api/inventory`        | Inventory base URL.                             |
-| `AUTH`       | `alice:alice-pw-1`                                  | BASIC credentials for every inventory call.     |
-| `AUTH_ALT`   | `bob:bob-pw-1`                                      | Second identity used by the two-user `changedBy` test. |
-| `PGHOST`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`, `PSQL` | hal9000/steve/STEVE/... | Only read when `--clean` is passed.             |
+| `BASE`       | `http://hal9000:8080/restdemo/api/inventory`        | Inventory base URL. Override to the HTTPS URL.  |
+| `AUTH`       | `alice:alice-pw-1`                                  | BASIC credentials for every inventory call. Override with the current password. |
+| `AUTH_ALT`   | `bob:bob-pw-1`                                      | Second identity used by the two-user `changedBy` test. Override with the current password. |
+| `PGHOST`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`, `PSQL` | deepthought/Steve/STEVE/... | Only read when `--clean` is passed.             |
 
 Requires `curl` and `jq`. `--clean` additionally needs `psql` with
 `PGPASSWORD` set (or an entry in `~/.pgpass`).

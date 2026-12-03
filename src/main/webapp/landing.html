@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <title>My Customers</title>
+    <script src="crumbs.js" defer></script>
     <style>
         body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
         header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
@@ -36,6 +37,14 @@
                         border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.95rem;
                         cursor: pointer; }
         button.logout:hover { background: #fef2f2; border-color: #fecaca; }
+        button.maintenance { padding: 0.55rem 1rem; background: #fff; color: #1d4ed8;
+                             border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.95rem;
+                             cursor: pointer; margin-left: 0.5rem; }
+        button.maintenance:hover { background: #eff6ff; border-color: #bfdbfe; }
+        button.add-customer { padding: 0.4rem 0.85rem; background: #15803d; color: #fff;
+                              border: 0; border-radius: 4px; font-size: 0.9rem;
+                              cursor: pointer; margin: 0.5rem 0 0.25rem; }
+        button.add-customer:hover { background: #166534; }
     </style>
 </head>
 <body>
@@ -43,11 +52,13 @@
     <h1>My Customers</h1>
     <small id="who"></small>
 </header>
+<nav id="crumbs"></nav>
 <main>
     <div class="count" id="count"></div>
+    <button type="button" class="add-customer" id="add-customer">Add New Customer</button>
     <div id="status"></div>
     <div class="filters" id="filters" hidden>
-        Show customers with:
+        Highlight customers with:
         <label><input type="checkbox" id="filter-pending" checked> pending orders</label>
         <label><input type="checkbox" id="filter-shipped" checked> shipped orders</label>
         <label><input type="checkbox" id="filter-cancelled" checked> cancelled orders</label>
@@ -62,6 +73,7 @@
     </table>
     <div class="footer">
         <button type="button" class="logout" id="logout">Log out</button>
+        <button type="button" class="maintenance" id="maintenance">Maintenance</button>
     </div>
 </main>
 <script>
@@ -119,6 +131,12 @@
 
     const esc = s => (s == null ? '' : String(s)
         .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+    document.getElementById('maintenance').addEventListener('click', () => {
+        window.location.href = 'maintenance.html';
+    });
+    document.getElementById('add-customer').addEventListener('click', () => {
+        window.location.href = 'add-customer.html';
+    });
     document.getElementById('logout').addEventListener('click', async () => {
         try { localStorage.removeItem(FILTER_KEY); } catch (_) { /* ignore */ }
         try {

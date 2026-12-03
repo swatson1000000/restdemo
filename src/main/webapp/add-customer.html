@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Add Customer</title>
+    <script src="crumbs.js" defer></script>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
+        header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
+                 display: flex; justify-content: space-between; align-items: baseline; }
+        header h1 { margin: 0; font-size: 1.25rem; }
+        header a { color: #2563eb; text-decoration: none; }
+        header a:hover { text-decoration: underline; }
+        main { padding: 1.5rem 2rem; }
+        .card { background: #fff; padding: 1.5rem; border-radius: 6px; max-width: 560px;
+                box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+        label { display: block; margin-top: 1rem; font-size: 0.9rem; color: #333; }
+        input[type=text], input[type=number] { width: 100%; padding: 0.55rem 0.7rem; font-size: 1rem;
+                                               border: 1px solid #d1d5db; border-radius: 4px; margin-top: 0.3rem;
+                                               box-sizing: border-box; }
+        .actions { margin-top: 1.5rem; display: flex; gap: 0.75rem; }
+        button.submit { padding: 0.55rem 1rem; background: #15803d; color: #fff; border: 0;
+                        border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
+        button.submit:hover:not(:disabled) { background: #166534; }
+        button.submit:disabled { background: #9ca3af; cursor: not-allowed; }
+        button.back { padding: 0.55rem 1rem; background: #fff; color: #2563eb; border: 1px solid #d1d5db;
+                      border-radius: 4px; font-size: 0.95rem; cursor: pointer; }
+        button.back:hover { background: #eff6ff; border-color: #bfdbfe; }
+        .status { padding: 0.5rem 0; color: #b91c1c; min-height: 1.2em; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Add customer</h1>
+    <a href="landing.html">&larr; Back to customers</a>
+</header>
+<nav id="crumbs"></nav>
+<main>
+    <div class="status" id="status"></div>
+    <form class="card" id="form">
+        <label>First name
+            <input type="text" id="firstName" required>
+        </label>
+        <label>Last name
+            <input type="text" id="lastName" required>
+        </label>
+        <label>Address (optional)
+            <input type="text" id="address">
+        </label>
+        <label>Age
+            <input type="number" id="age" min="0" max="150" step="1" required>
+        </label>
+        <div class="actions">
+            <button type="submit" class="submit">Add customer</button>
+            <button type="button" class="back"
+                    onclick="window.location.href='landing.html'">
+                &larr; Back to My Customers
+            </button>
+        </div>
+    </form>
+</main>
+<script>
+const status    = document.getElementById('status');
+const form      = document.getElementById('form');
+const firstName = document.getElementById('firstName');
+const lastName  = document.getElementById('lastName');
+const address   = document.getElementById('address');
+const age       = document.getElementById('age');
+
+form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    status.textContent = '';
+    const first = firstName.value.trim();
+    const last  = lastName.value.trim();
+    const ageN  = Number(age.value);
+    if (first === '')                   { status.textContent = 'First name must not be blank.'; return; }
+    if (last === '')                    { status.textContent = 'Last name must not be blank.';  return; }
+    if (!Number.isInteger(ageN) || ageN < 0 || ageN > 150) {
+        status.textContent = 'Age must be an integer in [0, 150].'; return;
+    }
+    const btn = form.querySelector('button.submit');
+    btn.disabled = true;
+    const body = new URLSearchParams();
+    body.set('firstName', first);
+    body.set('lastName',  last);
+    if (address.value.trim() !== '') body.set('address', address.value.trim());
+    body.set('age', String(ageN));
+    let res;
+    try {
+        res = await fetch('api/me/customers', {
+            method: 'POST',
+            headers: { 'Accept': 'application/json',
+                       'Content-Type': 'application/x-www-form-urlencoded' },
+            body
+        });
+    } catch (e) {
+        status.textContent = 'Network error: ' + e.message;
+        btn.disabled = false;
+        return;
+    }
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        status.textContent = data.message || ('Create failed (' + res.status + ')');
+        btn.disabled = false;
+        return;
+    }
+    window.location.href = 'landing.html';
+});
+</script>
+</body>
+</html>

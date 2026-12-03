@@ -12,7 +12,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 
-@WebFilter(urlPatterns = {"/landing.html", "/customer-orders.html", "/new-order.html"})
+@WebFilter(urlPatterns = {"/landing.html", "/customer-orders.html", "/new-order.html",
+                          "/maintenance.html", "/password.html", "/inventory.html",
+                          "/customers.html", "/add-customer.html"})
 public class SessionAuthFilter implements Filter {
 
     @Override
