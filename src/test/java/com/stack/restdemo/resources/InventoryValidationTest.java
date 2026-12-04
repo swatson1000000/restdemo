@@ -66,14 +66,14 @@ class InventoryValidationTest {
 
     @Test
     void updateRejectsNullOldProduct() throws Exception {
-        Response r = resource.updateproduct(null, new Product("new", null, null));
+        Response r = resource.updateproduct(null, new Product("new", null, null, null));
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
         assertMessage("Path product is required", r);
     }
 
     @Test
     void updateRejectsEmptyOldProduct() throws Exception {
-        Response r = resource.updateproduct("", new Product("new", null, null));
+        Response r = resource.updateproduct("", new Product("new", null, null, null));
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
         assertMessage("Path product is required", r);
     }
@@ -82,21 +82,28 @@ class InventoryValidationTest {
     void updateRejectsNullBody() throws Exception {
         Response r = resource.updateproduct("old", null);
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertMessage("At least one of product, quantity, price must be supplied", r);
+        assertMessage("At least one of product, quantity, price, reorderAt must be supplied", r);
     }
 
     @Test
     void updateRejectsAllNullFields() throws Exception {
-        Response r = resource.updateproduct("old", new Product(null, null, null));
+        Response r = resource.updateproduct("old", new Product(null, null, null, null));
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
-        assertMessage("At least one of product, quantity, price must be supplied", r);
+        assertMessage("At least one of product, quantity, price, reorderAt must be supplied", r);
     }
 
     @Test
     void updateRejectsEmptyNewProduct() throws Exception {
-        Response r = resource.updateproduct("old", new Product("", null, null));
+        Response r = resource.updateproduct("old", new Product("", null, null, null));
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
         assertMessage("product in body must be non-empty", r);
+    }
+
+    @Test
+    void updateRejectsNegativeReorderAt() throws Exception {
+        Response r = resource.updateproduct("old", new Product(null, null, null, -1));
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("reorderAt must be >= 0", r);
     }
 
     @Test
@@ -109,6 +116,20 @@ class InventoryValidationTest {
     @Test
     void getRejectsNegativeOffset() throws Exception {
         Response r = resource.getproducts(null, 10, -1);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("offset must be >= 0", r);
+    }
+
+    @Test
+    void lowStockRejectsInvalidLimit() throws Exception {
+        Response r = resource.lowStock(0, 0);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("limit must be between 1 and 1000", r);
+    }
+
+    @Test
+    void lowStockRejectsNegativeOffset() throws Exception {
+        Response r = resource.lowStock(10, -1);
         assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
         assertMessage("offset must be >= 0", r);
     }

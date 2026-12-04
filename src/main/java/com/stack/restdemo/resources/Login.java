@@ -25,7 +25,7 @@ import jakarta.ws.rs.core.Response;
 @Path("login")
 public class Login {
 
-    private static final String TABLE = "\"STEVE\".users";
+    private static final String TABLE = "\"REST\".users";
 
     @Resource(lookup = "jdbc/steve")
     private DataSource ds;
@@ -51,22 +51,25 @@ public class Login {
                     .entity(new Message("username and password required")).build();
         }
         String submittedHash = md5Hex(password);
+        boolean superuser;
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
-                     "SELECT password FROM " + TABLE
+                     "SELECT password, superuser FROM " + TABLE
                              + " WHERE username = ? AND is_current")) {
             ps.setString(1, username);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next() || !submittedHash.equalsIgnoreCase(rs.getString(1))) {
+                if (!rs.next() || !submittedHash.equalsIgnoreCase(rs.getString("password"))) {
                     return Response.status(Response.Status.UNAUTHORIZED)
                             .entity(new Message("invalid username or password")).build();
                 }
+                superuser = rs.getBoolean("superuser");
             }
         }
         HttpSession existing = request.getSession(false);
         if (existing != null) existing.invalidate();
         HttpSession session = request.getSession(true);
         session.setAttribute("username", username);
+        session.setAttribute("superuser", superuser);
         return Response.ok(new LoginResponse(username, session.getId())).build();
     }
 

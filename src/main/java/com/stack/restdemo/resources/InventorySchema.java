@@ -15,7 +15,7 @@ import jakarta.ejb.Startup;
 @Startup
 public class InventorySchema {
 
-    private static final String TABLE = "\"STEVE\".inventory";
+    private static final String TABLE = "\"REST\".inventory";
 
     @Resource(lookup = "jdbc/steve")
     private DataSource ds;
@@ -40,6 +40,7 @@ public class InventorySchema {
                 "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS is_current BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS price NUMERIC(10,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS reorder_at INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS changed_by TEXT NOT NULL DEFAULT 'anonymous'",
                 "UPDATE " + TABLE + " SET item_id = id WHERE item_id IS NULL",
                 "UPDATE " + TABLE + " SET op = CASE"
@@ -65,18 +66,18 @@ public class InventorySchema {
                         + "   ) t WHERE rn > 1)",
                 "CREATE UNIQUE INDEX IF NOT EXISTS inventory_product_unique_idx ON " + TABLE
                         + " (product) WHERE is_current AND product IS NOT NULL",
-                "CREATE OR REPLACE FUNCTION \"STEVE\".inv_make_current()"
+                "CREATE OR REPLACE FUNCTION \"REST\".inv_make_current()"
                         + " RETURNS TRIGGER AS $$"
                         + " BEGIN"
                         + "   IF NEW.item_id IS NULL THEN NEW.item_id := NEW.id; END IF;"
-                        + "   UPDATE \"STEVE\".inventory SET is_current = FALSE"
+                        + "   UPDATE \"REST\".inventory SET is_current = FALSE"
                         + "     WHERE item_id = NEW.item_id AND is_current;"
                         + "   NEW.is_current := TRUE;"
                         + "   RETURN NEW;"
                         + " END; $$ LANGUAGE plpgsql",
                 "DROP TRIGGER IF EXISTS inv_set_item_id ON " + TABLE,
                 "CREATE OR REPLACE TRIGGER inv_make_current BEFORE INSERT ON " + TABLE
-                        + " FOR EACH ROW EXECUTE FUNCTION \"STEVE\".inv_make_current()"
+                        + " FOR EACH ROW EXECUTE FUNCTION \"REST\".inv_make_current()"
         };
         try (Connection c = ds.getConnection();
              Statement st = c.createStatement()) {

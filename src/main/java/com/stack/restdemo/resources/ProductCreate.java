@@ -9,5 +9,6 @@ import jakarta.validation.constraints.NotBlank;
 public record ProductCreate(
         @NotBlank String product,
         @Min(0) Integer quantity,
-        @DecimalMin("0.0") BigDecimal price) {
+        @DecimalMin("0.0") BigDecimal price,
+        @Min(0) Integer reorderAt) {
 }

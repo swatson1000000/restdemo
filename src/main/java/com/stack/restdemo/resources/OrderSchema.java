@@ -15,7 +15,7 @@ import jakarta.ejb.Startup;
 @Startup
 public class OrderSchema {
 
-    private static final String TABLE = "\"STEVE\".orders";
+    private static final String TABLE = "\"REST\".orders";
 
     @Resource(lookup = "jdbc/steve")
     private DataSource ds;
@@ -39,14 +39,14 @@ public class OrderSchema {
                         + "changed_by TEXT NOT NULL DEFAULT 'anonymous')",
                 "CREATE INDEX IF NOT EXISTS orders_customer_id_idx ON " + TABLE + " (customer_id)",
                 "CREATE INDEX IF NOT EXISTS orders_item_id_idx ON " + TABLE + " (item_id)",
-                "CREATE OR REPLACE FUNCTION \"STEVE\".orders_touch_changed_at()"
+                "CREATE OR REPLACE FUNCTION \"REST\".orders_touch_changed_at()"
                         + " RETURNS TRIGGER AS $$"
                         + " BEGIN"
                         + "   NEW.changed_at := now();"
                         + "   RETURN NEW;"
                         + " END; $$ LANGUAGE plpgsql",
                 "CREATE OR REPLACE TRIGGER orders_touch_changed_at BEFORE UPDATE ON " + TABLE
-                        + " FOR EACH ROW EXECUTE FUNCTION \"STEVE\".orders_touch_changed_at()"
+                        + " FOR EACH ROW EXECUTE FUNCTION \"REST\".orders_touch_changed_at()"
         };
         try (Connection c = ds.getConnection();
              Statement st = c.createStatement()) {

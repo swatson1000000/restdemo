@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Inventory</title>
+    <script src="crumbs.js" defer></script>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
+        header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
+                 display: flex; justify-content: space-between; align-items: baseline; }
+        header h1 { margin: 0; font-size: 1.25rem; }
+        header a { color: #2563eb; text-decoration: none; }
+        header a:hover { text-decoration: underline; }
+        main { padding: 1.5rem 2rem; }
+        table { border-collapse: collapse; width: 100%; max-width: 900px; background: #fff;
+                border-radius: 6px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+        th, td { padding: 0.6rem 0.85rem; text-align: left; border-bottom: 1px solid #eef0f3; }
+        th { background: #f9fafb; font-weight: 600; font-size: 0.85rem;
+             text-transform: uppercase; letter-spacing: 0.03em; color: #555; }
+        td.qty { text-align: right; }
+        td.price { text-align: right; color: #555; }
+        td.reorder { text-align: right; color: #555; }
+        tr:last-child td { border-bottom: 0; }
+        tr:hover td { background: #fafbfc; }
+        tr.low td { background: #fef2f2; }
+        tr.low:hover td { background: #fee2e2; }
+        tr.low td.qty { color: #b91c1c; font-weight: 600; }
+        .count { color: #555; font-size: 0.9rem; margin-bottom: 0.5rem; }
+        .legend { color: #b91c1c; font-size: 0.85rem; margin-bottom: 0.5rem; }
+        .legend .swatch { display: inline-block; width: 0.8rem; height: 0.8rem;
+                          background: #fef2f2; border: 1px solid #fecaca; margin-right: 0.3rem;
+                          vertical-align: middle; }
+        .status { color: #b91c1c; padding: 0.5rem 0; min-height: 1.2em; }
+        .status.ok { color: #15803d; }
+        a.qty, a.reorder { color: #2563eb; text-decoration: none; }
+        a.qty:hover, a.reorder:hover { text-decoration: underline; }
+        a.reorder.unset { color: #6b7280; }
+        .pager { display: flex; gap: 0.5rem; align-items: center;
+                 margin-top: 1rem; max-width: 900px; }
+        .pager .spacer { flex: 1; }
+        .pager span { color: #555; font-size: 0.9rem; }
+        button { padding: 0.45rem 0.9rem; background: #fff; color: #2563eb;
+                 border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.9rem;
+                 cursor: pointer; }
+        button:hover:not(:disabled) { background: #eff6ff; border-color: #bfdbfe; }
+        button:disabled { color: #999; cursor: not-allowed; }
+        .footer { max-width: 900px; margin-top: 1.5rem; }
+        button.back { background: #fff; color: #2563eb; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Inventory</h1>
+    <small id="who"></small>
+</header>
+<nav id="crumbs"></nav>
+<main>
+    <div class="count" id="count"></div>
+    <div class="legend" id="legend" hidden>
+        <span class="swatch"></span><span id="lowCount"></span>
+    </div>
+    <div class="status" id="status"></div>
+    <table id="items" hidden>
+        <thead>
+            <tr><th>Product</th><th>Price</th><th class="qty">Quantity</th>
+                <th class="reorder">Reorder at</th></tr>
+        </thead>
+        <tbody></tbody>
+    </table>
+    <div class="pager">
+        <button type="button" id="prev">&larr; Prev</button>
+        <button type="button" id="next">Next &rarr;</button>
+        <span id="page"></span>
+        <div class="spacer"></div>
+    </div>
+    <div class="footer">
+        <button type="button" class="back"
+                onclick="window.location.href='maintenance.html'">
+            &larr; Back to Maintenance
+        </button>
+    </div>
+</main>
+<script>
+async function requireSuperuser() {
+    try {
+        const r = await fetch('api/me/customers',
+            { headers: { 'Accept': 'application/json' } });
+        if (r.status === 401) { window.location.href = 'login.html'; return false; }
+        if (r.headers.get('X-Superuser') !== 'true') {
+            window.location.href = 'maintenance.html?denied=1';
+            return false;
+        }
+        return true;
+    } catch (_) {
+        // network blip — fall through to let the page try; server 403s are the safety net
+        return true;
+    }
+}
+
+const PAGE = 20;
+const tbody    = document.querySelector('#items tbody');
+const table    = document.getElementById('items');
+const count    = document.getElementById('count');
+const legend   = document.getElementById('legend');
+const lowCount = document.getElementById('lowCount');
+const status   = document.getElementById('status');
+const who      = document.getElementById('who');
+const prev     = document.getElementById('prev');
+const next     = document.getElementById('next');
+const pageEl   = document.getElementById('page');
+
+let offset = Math.max(0, Number(new URLSearchParams(location.search).get('offset') || 0));
+let total  = 0;
+
+const esc = s => (s == null ? '' : String(s)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+
+function setStatus(msg, ok) {
+    status.textContent = msg || '';
+    status.className = 'status' + (msg && ok ? ' ok' : '');
+}
+
+async function load() {
+    setStatus('');
+    let res;
+    try {
+        res = await fetch('api/me/items?limit=' + PAGE + '&offset=' + offset,
+            { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
+    } catch (e) {
+        setStatus('Network error: ' + e.message);
+        return;
+    }
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    if (!res.ok) { setStatus('Failed to load items (' + res.status + ')'); return; }
+    const username = res.headers.get('X-Logged-In-As');
+    if (username) who.textContent = 'Signed in as ' + username;
+    total = Number(res.headers.get('X-Total-Count') || 0);
+    const items = await res.json();
+
+    if (items.length === 0 && offset > 0) {
+        // over-scrolled (e.g. qty changes shortened the list) — step back
+        offset = Math.max(0, total - PAGE);
+        return load();
+    }
+    render(items);
+}
+
+function isLow(it) {
+    return Number(it.reorderAt) > 0 && Number(it.quantity) <= Number(it.reorderAt);
+}
+
+function render(items) {
+    const from = total === 0 ? 0 : offset + 1;
+    const to   = Math.min(offset + items.length, total);
+    count.textContent = total + ' item' + (total === 1 ? '' : 's')
+                      + (total ? '; showing ' + from + '–' + to : '');
+    pageEl.textContent = total === 0
+        ? ''
+        : 'page ' + (Math.floor(offset / PAGE) + 1)
+          + ' of ' + Math.max(1, Math.ceil(total / PAGE));
+    prev.disabled = offset <= 0;
+    next.disabled = offset + items.length >= total;
+    const nLow = items.filter(isLow).length;
+    if (nLow > 0) {
+        lowCount.textContent = nLow + ' low-stock item' + (nLow === 1 ? '' : 's')
+                               + ' on this page';
+        legend.hidden = false;
+    } else {
+        legend.hidden = true;
+    }
+    tbody.innerHTML = items.map(it => {
+        const unset = !(Number(it.reorderAt) > 0);
+        return '<tr' + (isLow(it) ? ' class="low"' : '') + '>'
+            + '<td>' + esc(it.product) + '</td>'
+            + '<td class="price">$' + esc(it.price) + '</td>'
+            + '<td class="qty"><a class="qty" href="#" data-id="' + esc(it.itemId)
+              + '" data-qty="' + esc(it.quantity)
+              + '" data-name="' + esc(it.product) + '">'
+              + esc(it.quantity) + '</a></td>'
+            + '<td class="reorder"><a class="reorder' + (unset ? ' unset' : '')
+              + '" href="#" data-id="' + esc(it.itemId)
+              + '" data-reorder="' + esc(it.reorderAt)
+              + '" data-name="' + esc(it.product) + '">'
+              + (unset ? '—' : esc(it.reorderAt)) + '</a></td>'
+            + '</tr>';
+    }).join('');
+    table.hidden = false;
+}
+
+async function putField(path, field, value, errLabel) {
+    let res;
+    try {
+        res = await fetch(path, {
+            method: 'PUT',
+            headers: { 'Accept': 'application/json',
+                       'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ [field]: String(value) })
+        });
+    } catch (e) { setStatus('Network error: ' + e.message); return; }
+    if (res.status === 401) { window.location.href = 'login.html'; return; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setStatus(data.message || (errLabel + ' failed (' + res.status + ')')); return; }
+    setStatus(data.message || 'Updated.', true);
+    load();
+}
+
+tbody.addEventListener('click', async (ev) => {
+    const qLink = ev.target.closest('a.qty');
+    const rLink = ev.target.closest('a.reorder');
+    if (!qLink && !rLink) return;
+    ev.preventDefault();
+
+    if (qLink) {
+        const itemId = qLink.getAttribute('data-id');
+        const current = qLink.getAttribute('data-qty');
+        const name = qLink.getAttribute('data-name');
+        const input = window.prompt('New quantity for ' + name + ':', current);
+        if (input == null) return;
+        const n = Number(input);
+        if (!Number.isInteger(n) || n < 0) {
+            setStatus('Quantity must be a non-negative integer.');
+            return;
+        }
+        if (String(n) === current) return;
+        await putField('api/me/items/' + encodeURIComponent(itemId) + '/quantity',
+                       'quantity', n, 'Update');
+        return;
+    }
+
+    const itemId = rLink.getAttribute('data-id');
+    const current = rLink.getAttribute('data-reorder');
+    const name = rLink.getAttribute('data-name');
+    const input = window.prompt(
+        'Reorder-at threshold for ' + name + ' (0 to disable):', current);
+    if (input == null) return;
+    const n = Number(input);
+    if (!Number.isInteger(n) || n < 0) {
+        setStatus('Reorder-at must be a non-negative integer.');
+        return;
+    }
+    if (String(n) === current) return;
+    await putField('api/me/items/' + encodeURIComponent(itemId) + '/reorder_at',
+                   'reorderAt', n, 'Update');
+});
+
+prev.addEventListener('click', () => { offset = Math.max(0, offset - PAGE); load(); });
+next.addEventListener('click', () => { offset = offset + PAGE; load(); });
+
+(async () => { if (await requireSuperuser()) load(); })();
+</script>
+</body>
+</html>

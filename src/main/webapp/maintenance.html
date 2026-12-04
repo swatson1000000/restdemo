@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Maintenance</title>
+    <script src="crumbs.js" defer></script>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
+        header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
+                 display: flex; justify-content: space-between; align-items: baseline; }
+        header h1 { margin: 0; font-size: 1.25rem; }
+        header a { color: #2563eb; text-decoration: none; }
+        header a:hover { text-decoration: underline; }
+        main { padding: 1.5rem 2rem; }
+        .tiles { display: flex; gap: 1rem; flex-wrap: wrap; max-width: 760px; }
+        a.tile { flex: 1 1 320px; background: #fff; padding: 1.25rem 1.5rem;
+                 border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+                 text-decoration: none; color: #111; display: block;
+                 border: 1px solid transparent; }
+        a.tile:hover { border-color: #bfdbfe; background: #eff6ff; }
+        a.tile h2 { margin: 0 0 0.35rem 0; font-size: 1.05rem; color: #1d4ed8; }
+        a.tile p  { margin: 0; color: #555; font-size: 0.9rem; }
+        .note { color: #555; font-size: 0.85rem; margin-top: 0.75rem;
+                max-width: 760px; }
+        .denied { background: #fef3c7; border: 1px solid #fde68a; color: #92400e;
+                  padding: 0.5rem 0.85rem; border-radius: 4px; max-width: 760px;
+                  margin-bottom: 1rem; font-size: 0.9rem; }
+        .footer { max-width: 760px; margin-top: 1.5rem; }
+        button.back { padding: 0.55rem 1rem; background: #fff; color: #2563eb;
+                      border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.95rem;
+                      cursor: pointer; }
+        button.back:hover { background: #eff6ff; border-color: #bfdbfe; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Maintenance</h1>
+    <small id="who"></small>
+</header>
+<nav id="crumbs"></nav>
+<main>
+    <div class="denied" id="denied" hidden>
+        Inventory and Customer maintenance require superuser access.
+        You were redirected back here.
+    </div>
+    <div class="tiles">
+        <a class="tile" href="password.html">
+            <h2>Change password</h2>
+            <p>Update the password you use to sign in.</p>
+        </a>
+        <a class="tile" id="tile-inventory" href="inventory.html" hidden>
+            <h2>Inventory</h2>
+            <p>See every item in stock, 20 to a page, and edit quantities.</p>
+        </a>
+        <a class="tile" id="tile-customers" href="customers.html" hidden>
+            <h2>Customers</h2>
+            <p>See and update your customers' names, addresses, and ages.</p>
+        </a>
+    </div>
+    <p class="note" id="note" hidden>
+        Inventory and Customer maintenance require superuser access.
+    </p>
+    <div class="footer">
+        <button type="button" class="back"
+                onclick="window.location.href='landing.html'">
+            &larr; Back to My Customers
+        </button>
+    </div>
+</main>
+<script>
+if (new URLSearchParams(location.search).get('denied') === '1') {
+    document.getElementById('denied').hidden = false;
+}
+
+(async () => {
+    try {
+        const res = await fetch('api/me/customers',
+            { headers: { 'Accept': 'application/json' } });
+        if (res.status === 401) { window.location.href = 'login.html'; return; }
+        const username = res.headers.get('X-Logged-In-As');
+        if (username) document.getElementById('who').textContent = 'Signed in as ' + username;
+        const superuser = res.headers.get('X-Superuser') === 'true';
+        if (superuser) {
+            document.getElementById('tile-inventory').hidden = false;
+            document.getElementById('tile-customers').hidden = false;
+        } else {
+            document.getElementById('note').hidden = false;
+        }
+    } catch (_) { /* ignore — menu still works */ }
+})();
+</script>
+</body>
+</html>

@@ -15,7 +15,7 @@ import jakarta.ejb.Startup;
 @Startup
 public class CustomerSchema {
 
-    private static final String TABLE = "\"STEVE\".customer";
+    private static final String TABLE = "\"REST\".customer";
 
     @Resource(lookup = "jdbc/steve")
     private DataSource ds;
@@ -42,17 +42,17 @@ public class CustomerSchema {
                 "ALTER TABLE " + TABLE + " ADD COLUMN IF NOT EXISTS username TEXT",
                 "CREATE INDEX IF NOT EXISTS customer_customer_id_idx ON " + TABLE + " (customer_id)",
                 "CREATE INDEX IF NOT EXISTS customer_username_idx ON " + TABLE + " (username) WHERE is_current",
-                "CREATE OR REPLACE FUNCTION \"STEVE\".cust_make_current()"
+                "CREATE OR REPLACE FUNCTION \"REST\".cust_make_current()"
                         + " RETURNS TRIGGER AS $$"
                         + " BEGIN"
                         + "   IF NEW.customer_id IS NULL THEN NEW.customer_id := NEW.id; END IF;"
-                        + "   UPDATE \"STEVE\".customer SET is_current = FALSE"
+                        + "   UPDATE \"REST\".customer SET is_current = FALSE"
                         + "     WHERE customer_id = NEW.customer_id AND is_current;"
                         + "   NEW.is_current := TRUE;"
                         + "   RETURN NEW;"
                         + " END; $$ LANGUAGE plpgsql",
                 "CREATE OR REPLACE TRIGGER cust_make_current BEFORE INSERT ON " + TABLE
-                        + " FOR EACH ROW EXECUTE FUNCTION \"STEVE\".cust_make_current()",
+                        + " FOR EACH ROW EXECUTE FUNCTION \"REST\".cust_make_current()",
                 "DO $$ BEGIN"
                         + "  IF NOT EXISTS (SELECT 1 FROM " + TABLE
                         + "                   WHERE is_current AND username = 'Steve') THEN"

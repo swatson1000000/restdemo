@@ -40,6 +40,35 @@
         }
       }
     },
+    "/inventory/low": {
+      "get": {
+        "summary": "List products at or below their reorder threshold",
+        "description": "Only returns rows with reorder_at > 0 and quantity <= reorder_at. Ordered by deficit (most under first), then product name.",
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } },
+          { "name": "offset", "in": "query", "required": false,
+            "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of low-stock products.",
+            "headers": {
+              "X-Total-Count": {
+                "schema": { "type": "integer" },
+                "description": "Total low-stock rows (independent of limit/offset)."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Product" } }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
     "/inventory/get_deleted": {
       "get": {
         "summary": "List current rows including soft-deleted items",
@@ -187,7 +216,9 @@
         "properties": {
           "product": { "type": "string" },
           "quantity": { "type": "integer" },
-          "price": { "type": "number", "format": "double" }
+          "price": { "type": "number", "format": "double" },
+          "reorderAt": { "type": "integer", "minimum": 0,
+                         "description": "Low-stock threshold; 0 disables the alert." }
         }
       },
       "ProductCreate": {
@@ -196,7 +227,8 @@
         "properties": {
           "product": { "type": "string", "minLength": 1 },
           "quantity": { "type": "integer", "minimum": 0 },
-          "price": { "type": "number", "format": "double", "minimum": 0 }
+          "price": { "type": "number", "format": "double", "minimum": 0 },
+          "reorderAt": { "type": "integer", "minimum": 0 }
         }
       },
       "ProductSnapshot": {
@@ -205,6 +237,7 @@
           "product": { "type": "string" },
           "quantity": { "type": "integer" },
           "price": { "type": "number", "format": "double" },
+          "reorderAt": { "type": "integer" },
           "deleted": { "type": "boolean" }
         }
       },
@@ -218,6 +251,7 @@
           "to": { "type": "string", "nullable": true },
           "quantity": { "type": "integer" },
           "price": { "type": "number", "format": "double" },
+          "reorderAt": { "type": "integer" },
           "changedBy": { "type": "string" }
         }
       },

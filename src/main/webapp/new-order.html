@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <title>New Order</title>
+    <script src="crumbs.js" defer></script>
     <style>
         body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #111; }
         header { background: #fff; padding: 1rem 2rem; border-bottom: 1px solid #e5e7eb;
@@ -33,6 +34,7 @@
     <h1 id="title">New order</h1>
     <a href="landing.html">&larr; Back to customers</a>
 </header>
+<nav id="crumbs"></nav>
 <main>
     <div class="status" id="status"></div>
     <form class="card" id="form" hidden>
@@ -80,8 +82,10 @@ async function init() {
     }
     if (!res.ok) { status.textContent = 'Failed to load customer (' + res.status + ')'; return; }
     const customerName = res.headers.get('X-Customer-Name');
-    title.textContent = customerName ? ('New order for ' + customerName)
-                                     : ('New order for customer #' + customerId);
+    const heading = customerName ? ('New order for ' + customerName)
+                                 : ('New order for customer #' + customerId);
+    title.textContent = heading;
+    window.crumbs.setCurrent(heading);
 
     let itemsRes;
     try {

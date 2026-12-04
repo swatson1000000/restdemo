@@ -193,7 +193,7 @@ public class MyCustomers {
                 total = rs.getLong(1);
             }
             StringBuilder sql = new StringBuilder(
-                    "SELECT item_id, product, quantity, price FROM " + INVENTORY
+                    "SELECT item_id, product, quantity, price, reorder_at FROM " + INVENTORY
                             + " WHERE is_current AND product IS NOT NULL"
                             + " ORDER BY product");
             if (limit != null)  sql.append(" LIMIT ").append(limit);
@@ -205,7 +205,8 @@ public class MyCustomers {
                             rs.getLong("item_id"),
                             rs.getString("product"),
                             rs.getInt("quantity"),
-                            rs.getBigDecimal("price")));
+                            rs.getBigDecimal("price"),
+                            rs.getInt("reorder_at")));
                 }
             }
             return Response.ok(items).header("X-Total-Count", total).build();
@@ -228,8 +229,10 @@ public class MyCustomers {
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + INVENTORY
-                             + " (item_id, product, previous_value, op, quantity, price, changed_by)"
-                             + " SELECT item_id, product, product, 'update', ?, price, ?"
+                             + " (item_id, product, previous_value, op, quantity, price,"
+                             + "  reorder_at, changed_by)"
+                             + " SELECT item_id, product, product, 'update', ?, price,"
+                             + "        reorder_at, ?"
                              + " FROM " + INVENTORY
                              + " WHERE is_current AND product IS NOT NULL AND item_id = ?")) {
             ps.setInt(1, quantity);
@@ -240,6 +243,40 @@ public class MyCustomers {
                         .entity(new Message("item " + itemId + " not found")).build();
             }
             return Response.ok(new Message("item " + itemId + " quantity set to " + quantity)).build();
+        }
+    }
+
+    @PUT
+    @Path("items/{itemId}/reorder_at")
+    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response updateItemReorderAt(@PathParam("itemId") long itemId,
+                                        @FormParam("reorderAt") Integer reorderAt) throws SQLException {
+        String username = sessionUser();
+        if (username == null) return unauthorized();
+        if (!isSuperuser()) return forbidden();
+        if (reorderAt == null || reorderAt < 0) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new Message("reorderAt must be >= 0")).build();
+        }
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "INSERT INTO " + INVENTORY
+                             + " (item_id, product, previous_value, op, quantity, price,"
+                             + "  reorder_at, changed_by)"
+                             + " SELECT item_id, product, product, 'update', quantity, price,"
+                             + "        ?, ?"
+                             + " FROM " + INVENTORY
+                             + " WHERE is_current AND product IS NOT NULL AND item_id = ?")) {
+            ps.setInt(1, reorderAt);
+            ps.setString(2, username);
+            ps.setLong(3, itemId);
+            if (ps.executeUpdate() == 0) {
+                return Response.status(Response.Status.NOT_FOUND)
+                        .entity(new Message("item " + itemId + " not found")).build();
+            }
+            return Response.ok(new Message(
+                    "item " + itemId + " reorderAt set to " + reorderAt)).build();
         }
     }
 
@@ -523,9 +560,10 @@ public class MyCustomers {
 
                 try (PreparedStatement ps = c.prepareStatement(
                         "INSERT INTO " + INVENTORY
-                                + " (item_id, product, previous_value, op, quantity, price, changed_by)"
+                                + " (item_id, product, previous_value, op, quantity, price,"
+                                + "  reorder_at, changed_by)"
                                 + " SELECT item_id, product, product, 'update',"
-                                + "        quantity - ?, price, ?"
+                                + "        quantity - ?, price, reorder_at, ?"
                                 + " FROM " + INVENTORY
                                 + " WHERE is_current AND item_id = ?")) {
                     ps.setInt(1, shipQty);

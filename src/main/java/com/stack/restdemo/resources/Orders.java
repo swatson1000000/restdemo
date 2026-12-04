@@ -33,7 +33,7 @@ import jakarta.ws.rs.core.SecurityContext;
 @Path("orders")
 public class Orders {
 
-    private static final String TABLE = "\"STEVE\".orders";
+    private static final String TABLE = "\"REST\".orders";
 
     private static final String SELECT_COLUMNS =
             "id, customer_id, item_id, quantity, date_ordered, date_shipped,"

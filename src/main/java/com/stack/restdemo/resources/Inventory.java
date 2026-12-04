@@ -33,7 +33,7 @@ import jakarta.ws.rs.core.SecurityContext;
 @Path("inventory")
 public class Inventory {
 
-    private static final String TABLE = "\"STEVE\".inventory";
+    private static final String TABLE = "\"REST\".inventory";
 
     @Resource(lookup = "jdbc/steve")
     private DataSource ds;
@@ -62,17 +62,19 @@ public class Inventory {
     public Response addproducts(@NotNull @Valid ProductCreate body) throws SQLException {
         int qty = body.quantity() == null ? 0 : body.quantity();
         BigDecimal price = body.price() == null ? BigDecimal.ZERO : body.price();
+        int reorderAt = body.reorderAt() == null ? 0 : body.reorderAt();
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
-                             + " (product, previous_value, op, quantity, price, changed_by)"
-                             + " VALUES (?, NULL, 'add', ?, ?, ?)")) {
+                             + " (product, previous_value, op, quantity, price, reorder_at, changed_by)"
+                             + " VALUES (?, NULL, 'add', ?, ?, ?, ?)")) {
             ps.setString(1, body.product());
             ps.setInt(2, qty);
             ps.setBigDecimal(3, price);
-            ps.setString(4, currentUser());
+            ps.setInt(4, reorderAt);
+            ps.setString(5, currentUser());
             ps.executeUpdate();
-            return Response.ok(new Product(body.product(), qty, price)).build();
+            return Response.ok(new Product(body.product(), qty, price, reorderAt)).build();
         }
     }
 
@@ -106,7 +108,7 @@ public class Inventory {
 
             List<Product> items = new ArrayList<>();
             try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT product, quantity, price FROM " + TABLE
+                    "SELECT product, quantity, price, reorder_at FROM " + TABLE
                             + " WHERE is_current AND product IS NOT NULL"
                             + "   AND (CAST(? AS TEXT) IS NULL OR product ILIKE ?)"
                             + " ORDER BY item_id LIMIT ? OFFSET ?")) {
@@ -116,7 +118,8 @@ public class Inventory {
                 ps.setInt(4, offset);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        items.add(new Product(rs.getString(1), rs.getInt(2), rs.getBigDecimal(3)));
+                        items.add(new Product(
+                                rs.getString(1), rs.getInt(2), rs.getBigDecimal(3), rs.getInt(4)));
                     }
                 }
             }
@@ -130,7 +133,7 @@ public class Inventory {
     public Response getproductsIncludingDeleted() throws SQLException {
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
-                     "SELECT product, previous_value, quantity, price FROM " + TABLE
+                     "SELECT product, previous_value, quantity, price, reorder_at FROM " + TABLE
                              + " WHERE is_current"
                              + " ORDER BY (product IS NULL), item_id");
              ResultSet rs = ps.executeQuery()) {
@@ -140,14 +143,57 @@ public class Inventory {
                 String prev = rs.getString(2);
                 int qty = rs.getInt(3);
                 BigDecimal price = rs.getBigDecimal(4);
+                int reorderAt = rs.getInt(5);
                 if (prod != null) {
-                    items.add(new ProductSnapshot(prod, qty, price, false));
+                    items.add(new ProductSnapshot(prod, qty, price, reorderAt, false));
                 } else {
                     items.add(new ProductSnapshot(
-                            prev == null ? "(unknown)" : prev, qty, price, true));
+                            prev == null ? "(unknown)" : prev, qty, price, reorderAt, true));
                 }
             }
             return Response.ok(items).build();
+        }
+    }
+
+    @GET
+    @Path("low")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response lowStock(
+            @QueryParam("limit") @DefaultValue("100") int limit,
+            @QueryParam("offset") @DefaultValue("0") int offset) throws SQLException {
+        if (limit < 1 || limit > 1000) {
+            return bad("limit must be between 1 and 1000");
+        }
+        if (offset < 0) {
+            return bad("offset must be >= 0");
+        }
+        try (Connection c = ds.getConnection()) {
+            long total;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT COUNT(*) FROM " + TABLE
+                            + " WHERE is_current AND product IS NOT NULL"
+                            + "   AND reorder_at > 0 AND quantity <= reorder_at");
+                 ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                total = rs.getLong(1);
+            }
+            List<Product> items = new ArrayList<>();
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT product, quantity, price, reorder_at FROM " + TABLE
+                            + " WHERE is_current AND product IS NOT NULL"
+                            + "   AND reorder_at > 0 AND quantity <= reorder_at"
+                            + " ORDER BY (quantity - reorder_at), product"
+                            + " LIMIT ? OFFSET ?")) {
+                ps.setInt(1, limit);
+                ps.setInt(2, offset);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        items.add(new Product(
+                                rs.getString(1), rs.getInt(2), rs.getBigDecimal(3), rs.getInt(4)));
+                    }
+                }
+            }
+            return Response.ok(items).header("X-Total-Count", total).build();
         }
     }
 
@@ -161,18 +207,24 @@ public class Inventory {
             return bad("Path product is required");
         }
         if (body == null
-                || (body.product() == null && body.quantity() == null && body.price() == null)) {
-            return bad("At least one of product, quantity, price must be supplied");
+                || (body.product() == null && body.quantity() == null && body.price() == null
+                    && body.reorderAt() == null)) {
+            return bad("At least one of product, quantity, price, reorderAt must be supplied");
         }
         if (body.product() != null && body.product().isEmpty()) {
             return bad("product in body must be non-empty");
         }
+        if (body.reorderAt() != null && body.reorderAt() < 0) {
+            return bad("reorderAt must be >= 0");
+        }
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
-                             + " (item_id, product, previous_value, op, quantity, price, changed_by)"
+                             + " (item_id, product, previous_value, op, quantity, price,"
+                             + "  reorder_at, changed_by)"
                              + " SELECT item_id, COALESCE(?, product), product, 'update',"
-                             + "        COALESCE(?, quantity), COALESCE(?, price), ?"
+                             + "        COALESCE(?, quantity), COALESCE(?, price),"
+                             + "        COALESCE(?, reorder_at), ?"
                              + " FROM " + TABLE
                              + " WHERE is_current AND product = ?")) {
             ps.setString(1, body.product());
@@ -186,8 +238,13 @@ public class Inventory {
             } else {
                 ps.setBigDecimal(3, body.price());
             }
-            ps.setString(4, currentUser());
-            ps.setString(5, oldProduct);
+            if (body.reorderAt() == null) {
+                ps.setNull(4, Types.INTEGER);
+            } else {
+                ps.setInt(4, body.reorderAt());
+            }
+            ps.setString(5, currentUser());
+            ps.setString(6, oldProduct);
             int rows = ps.executeUpdate();
             if (rows > 0) {
                 return Response.ok(new Message("Product: " + oldProduct + " updated")).build();
@@ -206,8 +263,10 @@ public class Inventory {
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
-                             + " (item_id, product, previous_value, op, quantity, price, changed_by)"
-                             + " SELECT item_id, NULL, product, 'delete', quantity, price, ?"
+                             + " (item_id, product, previous_value, op, quantity, price,"
+                             + "  reorder_at, changed_by)"
+                             + " SELECT item_id, NULL, product, 'delete', quantity, price,"
+                             + "        reorder_at, ?"
                              + " FROM " + TABLE
                              + " WHERE is_current AND product = ?")) {
             ps.setString(1, currentUser());
@@ -231,8 +290,10 @@ public class Inventory {
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE
-                             + " (item_id, product, previous_value, op, quantity, price, changed_by)"
-                             + " SELECT item_id, previous_value, NULL, 'restore', quantity, price, ?"
+                             + " (item_id, product, previous_value, op, quantity, price,"
+                             + "  reorder_at, changed_by)"
+                             + " SELECT item_id, previous_value, NULL, 'restore', quantity, price,"
+                             + "        reorder_at, ?"
                              + " FROM " + TABLE
                              + " WHERE is_current AND product IS NULL AND previous_value = ?"
                              + " ORDER BY id DESC LIMIT 1")) {
@@ -272,7 +333,7 @@ public class Inventory {
             List<HistoryEntry> entries = new ArrayList<>();
             int n = 0;
             try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT id, op, product, previous_value, quantity, price,"
+                    "SELECT id, op, product, previous_value, quantity, price, reorder_at,"
                             + "       changed_at, changed_by"
                             + " FROM " + TABLE + " WHERE item_id = ? ORDER BY id")) {
                 ps.setLong(1, itemId);
@@ -287,6 +348,7 @@ public class Inventory {
                                 rs.getString("product"),
                                 rs.getInt("quantity"),
                                 rs.getBigDecimal("price"),
+                                rs.getInt("reorder_at"),
                                 rs.getString("changed_by")));
                     }
                 }

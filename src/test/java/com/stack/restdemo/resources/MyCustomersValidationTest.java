@@ -79,4 +79,25 @@ class MyCustomersValidationTest {
         assertEquals(Response.Status.FORBIDDEN.getStatusCode(), r.getStatus());
         assertMessage("superuser privilege required", r);
     }
+
+    @Test
+    void updateItemReorderAtRejectsNull() throws Exception {
+        Response r = resource.updateItemReorderAt(1L, null);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("reorderAt must be >= 0", r);
+    }
+
+    @Test
+    void updateItemReorderAtRejectsNegative() throws Exception {
+        Response r = resource.updateItemReorderAt(1L, -1);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("reorderAt must be >= 0", r);
+    }
+
+    @Test
+    void updateItemReorderAtRejectsNonSuperuser() throws Exception {
+        Response r = nonSuper.updateItemReorderAt(1L, 5);
+        assertEquals(Response.Status.FORBIDDEN.getStatusCode(), r.getStatus());
+        assertMessage("superuser privilege required", r);
+    }
 }
