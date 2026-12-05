@@ -1,5 +1,7 @@
 # restdemo
 
+[![CI](https://github.com/swatson1000000/restdemo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/swatson1000000/restdemo/actions/workflows/ci.yml)
+
 A JAX-RS CRUD service backed by Postgres. Three REST resources:
 **inventory** (products) and **customer** (people) use an append-only
 history pattern; **orders** (linking customers to inventory items) is
