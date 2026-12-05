@@ -63,7 +63,7 @@ Table `"REST".inventory`:
 | `item_id`        | bigint        | stable identity of a logical product       |
 | `product`        | text          | current name (NULL on delete rows)         |
 | `previous_value` | text          | previous name (on update/delete/restore)   |
-| `op`             | text          | `add` \| `update` \| `delete` \| `restore` |
+| `op`             | text          | `add` \| `update` \| `delete` \| `restore` \| `receive` |
 | `changed_at`     | timestamptz   | server time of insert                      |
 | `is_current`     | boolean       | TRUE on exactly one row per `item_id`      |
 | `quantity`       | integer       | NOT NULL DEFAULT 0                         |
@@ -80,6 +80,10 @@ Schema-level invariants:
   `is_current` to TRUE and flips the previous current row for the same
   `item_id` to FALSE. The audit trail is therefore one `item_id` chain
   with exactly one `is_current=TRUE` row.
+- **CHECK constraint `inventory_quantity_nonneg`** rejects
+  `quantity < 0` at the DB layer. All user-facing paths already reject
+  negative quantities in Java; the constraint is a backstop against
+  bugs in future paths or direct SQL.
 
 Renames keep the same `item_id`; `item_id` is only allocated on `add`.
 `GET /history` resolves the `item_id` for a given name via
@@ -101,6 +105,7 @@ the shape `{"message": "..."}`.
 | DELETE | `/delete/{product}`  | —                   | `Message`           | Appends an `op=delete` row with `product=NULL`, carrying forward `quantity`/`price`/`reorder_at`. |
 | POST   | `/restore/{product}` | —                   | `Message`           | Finds the deleted row for `product` and reinstates it; carries forward `quantity`/`price`/`reorder_at` from the delete row. |
 | GET    | `/history/{product}` | —                   | `HistoryResponse`   | All rows for the resolved `item_id`, in insert order.     |
+| PUT    | `/bulk`              | `[BulkItemUpdate]`  | `Message`           | Transactional, all-or-nothing partial update across many items. Body is a JSON array of `{itemId, product?, quantity?, price?, reorderAt?}`; nulls are carried forward via `COALESCE` (same semantics as `/update/{product}`). Caps at 1000 items/call. 400 on empty/oversized list, missing `itemId`, or all-null fields at any index (message names the offending index); 404 if any `itemId` has no current, non-deleted row (also rolls back the whole batch). `changed_by` is the authenticated user; each successful item appends one `op=update` audit row. |
 
 Service endpoints (not under the inventory base):
 
@@ -564,6 +569,7 @@ down to what the logged-in user owns.
 | GET    | `/api/me/items`                                | —                | `[MyItem]`      | All current, non-deleted inventory rows, ordered by `product`. Optional `?limit` (`[1, 1000]`) and `?offset` (`>= 0`) query parameters page the result; the unpaginated count is returned in the `X-Total-Count` header. Used by `new-order.html` (unpaginated) and `inventory.html` (20/page). |
 | PUT    | `/api/me/items/{itemId}/quantity`              | form: `quantity` | `Message`       | Session-gated, **superuser-gated**. 403 `"superuser privilege required"` for non-superusers. Appends an `op=update` inventory row with the new `quantity` (product/price/`reorder_at` carried forward, `changed_by = session user`); the `inv_make_current` trigger flips `is_current`. 400 on `quantity < 0` or missing; 404 if no current, non-deleted row matches `itemId`. |
 | PUT    | `/api/me/items/{itemId}/reorder_at`            | form: `reorderAt`| `Message`       | Session-gated, **superuser-gated**. 403 `"superuser privilege required"` for non-superusers. Appends an `op=update` inventory row with the new `reorder_at` (product/quantity/price carried forward, `changed_by = session user`); the `inv_make_current` trigger flips `is_current`. Passing `0` disables the low-stock alert for that row. 400 on `reorderAt < 0` or missing; 404 if no current, non-deleted row matches `itemId`. Called from the Reorder-at column editor in `inventory.html`. |
+| POST   | `/api/me/items/{itemId}/receive`               | form: `delta`    | `Message`       | Session-gated, **superuser-gated**. Transactional replenish: locks the current inventory row (`SELECT ... FOR UPDATE`), reads `product`/`quantity`/`reorder_at`, appends an `op=receive` row with `quantity + delta` (product/price/`reorder_at` carried forward, `changed_by = session user`). On commit, if the receive crossed the reorder-at threshold upward (`reorder_at > 0 AND preStock <= reorder_at AND postStock > reorder_at`), fires a `Restocked` email as the symmetric counterpart to the low-stock alert on ship. 400 on `delta < 1` or missing; 404 if no current, non-deleted row matches `itemId`. |
 | POST   | `/api/me/customers/{customerId}/orders`        | form: `itemId`, `quantity` | `Message` | Owner-gated order create. 400 if `itemId`/`quantity < 1` or the item does not exist; 404 if the customer is not yours. `changed_by` = session username. Response is `Message` carrying the new order id (`"Order N created"`). |
 | PUT    | `/api/me/orders/{orderId}/quantity`            | form: `quantity` | `Message`       | 400 if `quantity < 1`. Owner-gated; 404 if the order's customer is not yours, 409 if it is already shipped or cancelled. |
 | POST   | `/api/me/orders/{orderId}/ship`                | optional `?shipQuantity=N`, optional `?balanceAsNewOrder=true` | `Message`       | Transactional. Owner-gated. Verifies the order is pending, locks the order and the current inventory row, decrements inventory by the ship quantity (appends an `op=update` inventory row carrying product/price forward), then flips `date_shipped = now()`. Without `shipQuantity`: ships the full order quantity. Returns 409 `ShipConflict` `{"message","available","ordered"}` if stock is 0, less than the ordered quantity, or if the inventory item has been deleted — the caller can retry with `?shipQuantity=N` ≤ `available`. With `shipQuantity`: also updates `orders.quantity` to `N` before shipping. If `balanceAsNewOrder=true` is also set and `N < orderQty`, inserts a new pending orders row (same `customer_id`, `item_id`, `quantity = orderQty - N`, `changed_by = session user`) inside the same transaction and appends `"; balance of K queued as order M"` to the response message. 400 if `shipQuantity < 1` or `shipQuantity > orderQty`; 404 if not yours; 409 if already shipped/cancelled. |
@@ -648,6 +654,21 @@ new balance order id when one was created. The send is
 fire-and-forget — any `MessagingException` (bad credentials, DNS,
 timeout) is logged at `WARNING` and does not affect the shipped
 response the caller sees.
+
+## Restocked email
+
+The upward-crossing counterpart to the low-stock email. After a
+successful `/api/me/items/{itemId}/receive` commit, `MyCustomers`
+compares the pre-receive stock (captured under `SELECT ... FOR UPDATE`)
+to the post-receive value; if the receive crossed the threshold —
+`reorder_at > 0 AND preStock <= reorder_at AND postStock > reorder_at`
+— it calls `Restocked.sendRestockedEmail(itemName, itemId, newQuantity,
+threshold, triggeredBy, at)` (an `@Asynchronous @Stateless` EJB) which
+sends a plain-text alert through the same `mail/restdemo` resource.
+Subject: `Restocked: <item> (#<id>) - <N> on hand (threshold <T>)`.
+Only the receive that first re-crosses the threshold fires; subsequent
+deliveries past that stay silent until a sell-down crosses back
+downward.
 
 ## Low-stock email
 

@@ -100,4 +100,32 @@ class MyCustomersValidationTest {
         assertEquals(Response.Status.FORBIDDEN.getStatusCode(), r.getStatus());
         assertMessage("superuser privilege required", r);
     }
+
+    @Test
+    void receiveItemRejectsNullDelta() throws Exception {
+        Response r = resource.receiveItem(1L, null);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("delta must be >= 1", r);
+    }
+
+    @Test
+    void receiveItemRejectsZeroDelta() throws Exception {
+        Response r = resource.receiveItem(1L, 0);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("delta must be >= 1", r);
+    }
+
+    @Test
+    void receiveItemRejectsNegativeDelta() throws Exception {
+        Response r = resource.receiveItem(1L, -1);
+        assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), r.getStatus());
+        assertMessage("delta must be >= 1", r);
+    }
+
+    @Test
+    void receiveItemRejectsNonSuperuser() throws Exception {
+        Response r = nonSuper.receiveItem(1L, 5);
+        assertEquals(Response.Status.FORBIDDEN.getStatusCode(), r.getStatus());
+        assertMessage("superuser privilege required", r);
+    }
 }

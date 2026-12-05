@@ -268,6 +268,92 @@ public class Inventory {
         }
     }
 
+    static final int BULK_MAX = 1000;
+
+    @PUT
+    @Path("bulk")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response bulkUpdate(List<BulkItemUpdate> items) throws SQLException {
+        Response err = validateBulk(items);
+        if (err != null) return err;
+        try (Connection c = ds.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                try (PreparedStatement ps = c.prepareStatement(
+                        "INSERT INTO " + TABLE
+                                + " (item_id, product, previous_value, op, quantity, price,"
+                                + "  reorder_at, changed_by)"
+                                + " SELECT item_id, COALESCE(?, product), product, 'update',"
+                                + "        COALESCE(?, quantity), COALESCE(?, price),"
+                                + "        COALESCE(?, reorder_at), ?"
+                                + " FROM " + TABLE
+                                + " WHERE is_current AND product IS NOT NULL AND item_id = ?")) {
+                    String user = currentUser();
+                    for (int i = 0; i < items.size(); i++) {
+                        BulkItemUpdate it = items.get(i);
+                        ps.setString(1, it.product());
+                        if (it.quantity() == null) ps.setNull(2, Types.INTEGER);
+                        else                       ps.setInt(2, it.quantity());
+                        if (it.price() == null)    ps.setNull(3, Types.NUMERIC);
+                        else                       ps.setBigDecimal(3, it.price());
+                        if (it.reorderAt() == null) ps.setNull(4, Types.INTEGER);
+                        else                        ps.setInt(4, it.reorderAt());
+                        ps.setString(5, user);
+                        ps.setLong(6, it.itemId());
+                        if (ps.executeUpdate() == 0) {
+                            c.rollback();
+                            return Response.status(Response.Status.NOT_FOUND)
+                                    .entity(new Message("item " + it.itemId()
+                                            + " not found (at index " + i + ")")).build();
+                        }
+                    }
+                }
+                c.commit();
+                return Response.ok(new Message(
+                        items.size() + " items updated")).build();
+            } catch (SQLException e) {
+                c.rollback();
+                throw e;
+            } finally {
+                c.setAutoCommit(true);
+            }
+        }
+    }
+
+    static Response validateBulk(List<BulkItemUpdate> items) {
+        if (items == null || items.isEmpty()) {
+            return bad("body must be a non-empty array");
+        }
+        if (items.size() > BULK_MAX) {
+            return bad("too many items (max " + BULK_MAX + ")");
+        }
+        for (int i = 0; i < items.size(); i++) {
+            BulkItemUpdate it = items.get(i);
+            if (it == null || it.itemId() == null) {
+                return bad("itemId is required at index " + i);
+            }
+            if (it.product() == null && it.quantity() == null
+                    && it.price() == null && it.reorderAt() == null) {
+                return bad("at least one of product, quantity, price, reorderAt"
+                        + " must be supplied at index " + i);
+            }
+            if (it.product() != null && it.product().isEmpty()) {
+                return bad("product must be non-empty at index " + i);
+            }
+            if (it.quantity() != null && it.quantity() < 0) {
+                return bad("quantity must be >= 0 at index " + i);
+            }
+            if (it.price() != null && it.price().signum() < 0) {
+                return bad("price must be >= 0 at index " + i);
+            }
+            if (it.reorderAt() != null && it.reorderAt() < 0) {
+                return bad("reorderAt must be >= 0 at index " + i);
+            }
+        }
+        return null;
+    }
+
     @DELETE
     @Path("delete/{product}")
     @Produces(MediaType.APPLICATION_JSON)

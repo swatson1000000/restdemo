@@ -77,7 +77,17 @@ public class InventorySchema {
                         + " END; $$ LANGUAGE plpgsql",
                 "DROP TRIGGER IF EXISTS inv_set_item_id ON " + TABLE,
                 "CREATE OR REPLACE TRIGGER inv_make_current BEFORE INSERT ON " + TABLE
-                        + " FOR EACH ROW EXECUTE FUNCTION \"REST\".inv_make_current()"
+                        + " FOR EACH ROW EXECUTE FUNCTION \"REST\".inv_make_current()",
+                "DO $$ BEGIN"
+                        + "   IF NOT EXISTS ("
+                        + "     SELECT 1 FROM pg_constraint"
+                        + "      WHERE conname = 'inventory_quantity_nonneg'"
+                        + "        AND conrelid = '\"REST\".inventory'::regclass"
+                        + "   ) THEN"
+                        + "     ALTER TABLE \"REST\".inventory"
+                        + "       ADD CONSTRAINT inventory_quantity_nonneg CHECK (quantity >= 0);"
+                        + "   END IF;"
+                        + " END $$"
         };
         try (Connection c = ds.getConnection();
              Statement st = c.createStatement()) {

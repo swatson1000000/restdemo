@@ -44,6 +44,9 @@ public class MyCustomers {
     @EJB
     private LowStock lowStockNotifier;
 
+    @EJB
+    private Restocked restockedNotifier;
+
     @Inject
     private Inventory inventory;
 
@@ -64,6 +67,10 @@ public class MyCustomers {
 
     void setLowStockNotifier(LowStock lowStockNotifier) {
         this.lowStockNotifier = lowStockNotifier;
+    }
+
+    void setRestockedNotifier(Restocked restockedNotifier) {
+        this.restockedNotifier = restockedNotifier;
     }
 
     String sessionUser() {
@@ -292,6 +299,72 @@ public class MyCustomers {
             }
             return Response.ok(new Message(
                     "item " + itemId + " reorderAt set to " + reorderAt)).build();
+        }
+    }
+
+    @POST
+    @Path("items/{itemId}/receive")
+    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response receiveItem(@PathParam("itemId") long itemId,
+                                @FormParam("delta") Integer delta) throws SQLException {
+        String username = sessionUser();
+        if (username == null) return unauthorized();
+        if (!isSuperuser()) return forbidden();
+        if (delta == null || delta < 1) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new Message("delta must be >= 1")).build();
+        }
+        try (Connection c = ds.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                String product;
+                int preStock;
+                int reorderAt;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT product, quantity, reorder_at FROM " + INVENTORY
+                                + " WHERE is_current AND product IS NOT NULL AND item_id = ?"
+                                + " FOR UPDATE")) {
+                    ps.setLong(1, itemId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            c.rollback();
+                            return Response.status(Response.Status.NOT_FOUND)
+                                    .entity(new Message("item " + itemId + " not found")).build();
+                        }
+                        product = rs.getString("product");
+                        preStock = rs.getInt("quantity");
+                        reorderAt = rs.getInt("reorder_at");
+                    }
+                }
+                try (PreparedStatement ps = c.prepareStatement(
+                        "INSERT INTO " + INVENTORY
+                                + " (item_id, product, previous_value, op, quantity, price,"
+                                + "  reorder_at, changed_by)"
+                                + " SELECT item_id, product, product, 'receive',"
+                                + "        quantity + ?, price, reorder_at, ?"
+                                + " FROM " + INVENTORY
+                                + " WHERE is_current AND item_id = ?")) {
+                    ps.setInt(1, delta);
+                    ps.setString(2, username);
+                    ps.setLong(3, itemId);
+                    ps.executeUpdate();
+                }
+                c.commit();
+                int postStock = preStock + delta;
+                if (reorderAt > 0 && preStock <= reorderAt && postStock > reorderAt) {
+                    restockedNotifier.sendRestockedEmail(product, itemId, postStock,
+                            reorderAt, username, java.time.Instant.now());
+                }
+                return Response.ok(new Message(
+                        "item " + itemId + " received " + delta
+                                + " (now " + postStock + ")")).build();
+            } catch (SQLException e) {
+                c.rollback();
+                throw e;
+            } finally {
+                c.setAutoCommit(true);
+            }
         }
     }
 
