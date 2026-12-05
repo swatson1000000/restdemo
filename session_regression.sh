@@ -2,7 +2,8 @@
 # session_regression.sh — curl-driven regression coverage for the
 # session-backed endpoints: /api/login, /api/user/password,
 # /api/me/customers/{id}/orders (inStock), /api/me/orders/{id}/ship
-# with ?balanceAsNewOrder=true.
+# with ?balanceAsNewOrder=true, /api/me/items/{id}/receive + the
+# Restocked email crossing check.
 #
 # Assumes the restdemo WAR is already deployed. The CRUD endpoints under
 # /api/inventory, /api/customer, /api/orders stay BASIC-authed and are
@@ -21,6 +22,9 @@
 #             (default sess-regression-pw-1). Rotated back to $PASS.
 #   AUTH      BASIC creds for inventory writes (needed to make the
 #             shipped inventory items exist). Default alice:alice-pw-1.
+#   LOGFILE   GlassFish server.log path for the Restocked email crossing
+#             check. Default /usr/local/glassfish8/glassfish/domains/domain1/logs/server.log.
+#             When unreadable (remote run), log-dependent checks SKIP.
 #
 # Requires: curl, jq, bash 4+.
 
@@ -322,6 +326,124 @@ else
         "curl -b $CK -X PUT -d quantity=5 $BASE/api/me/items/999999999/quantity"
 fi
 
+# --- /api/me/items/{id}/receive + Restocked email --------------------------
+
+LOG="${LOGFILE:-/usr/local/glassfish8/glassfish/domains/domain1/logs/server.log}"
+log_readable=0
+[[ -r "$LOG" ]] && log_readable=1
+
+RECV_IID=$(curl -s -b "$CK" "$BASE/api/me/items?limit=1000" \
+    | jq '[.[] | select(.reorderAt > 0)][0].itemId // empty')
+if [[ -z "$RECV_IID" || "$RECV_IID" == "null" ]]; then
+    printf 'SKIP /receive — no item with reorderAt > 0 available\n'
+else
+    sample=$(curl -s -b "$CK" "$BASE/api/me/items?limit=1000" \
+        | jq --argjson id "$RECV_IID" '[.[] | select(.itemId == $id)][0]')
+    RECV_ORIG_QTY=$(printf '%s' "$sample" | jq '.quantity')
+    RECV_PRODUCT=$(printf '%s' "$sample" | jq -r '.product')
+    RECV_RA=$(printf '%s' "$sample" | jq '.reorderAt')
+
+    # Validation
+    resp=$(curl -s -w $'\n%{http_code}' -b "$CK" -X POST \
+        --data-urlencode "delta=0" "$BASE/api/me/items/$RECV_IID/receive")
+    body=$(printf '%s' "$resp" | head -n -1); st=$(printf '%s' "$resp" | tail -n1)
+    check "POST /api/me/items/$RECV_IID/receive 400 on delta=0" 400 "$st" "$body" \
+        "curl -b $CK -X POST -d delta=0 $BASE/api/me/items/$RECV_IID/receive"
+    check_json_message "receive 400 on delta=0 returns 'delta must be >= 1'" \
+        "delta must be >= 1" "$body" "see above"
+
+    resp=$(curl -s -w $'\n%{http_code}' -b "$CK" -X POST \
+        --data-urlencode "delta=-1" "$BASE/api/me/items/$RECV_IID/receive")
+    body=$(printf '%s' "$resp" | head -n -1); st=$(printf '%s' "$resp" | tail -n1)
+    check "POST /api/me/items/$RECV_IID/receive 400 on delta=-1" 400 "$st" "$body" \
+        "curl -b $CK -X POST -d delta=-1 $BASE/api/me/items/$RECV_IID/receive"
+
+    st=$(curl -s -o /dev/null -w '%{http_code}' -b "$CK" -X POST \
+        --data-urlencode "delta=5" "$BASE/api/me/items/9999999999/receive")
+    check "POST /api/me/items/9999999999/receive 404 on unknown item" 404 "$st" "" \
+        "curl -b $CK -X POST -d delta=5 $BASE/api/me/items/9999999999/receive"
+
+    # Prime stock to the threshold so a positive delta crosses upward.
+    curl -s -b "$CK" -X PUT --data-urlencode "quantity=$RECV_RA" \
+        "$BASE/api/me/items/$RECV_IID/quantity" >/dev/null
+
+    if (( log_readable )); then before_cross=$(wc -l < "$LOG"); else before_cross=0; fi
+
+    DELTA=5
+    resp=$(curl -s -w $'\n%{http_code}' -b "$CK" -X POST \
+        --data-urlencode "delta=$DELTA" "$BASE/api/me/items/$RECV_IID/receive")
+    body=$(printf '%s' "$resp" | head -n -1); st=$(printf '%s' "$resp" | tail -n1)
+    check "POST /api/me/items/$RECV_IID/receive returns 200" 200 "$st" "$body" \
+        "curl -b $CK -X POST -d delta=$DELTA $BASE/api/me/items/$RECV_IID/receive"
+
+    expected=$(( RECV_RA + DELTA ))
+    confirmed=$(curl -s -b "$CK" "$BASE/api/me/items?limit=1000" \
+        | jq --argjson id "$RECV_IID" '[.[] | select(.itemId == $id)][0].quantity')
+    if [[ "$confirmed" == "$expected" ]]; then
+        pass=$((pass+1))
+        printf 'PASS db  item %s received %s; quantity=%s\n' "$RECV_IID" "$DELTA" "$confirmed"
+    else
+        fail=$((fail+1))
+        printf 'FAIL db  item %s post-receive quantity=%s (expected %s)\n' "$RECV_IID" "$confirmed" "$expected"
+    fi
+
+    # History must carry an op=receive row. /history is BASIC-authed via /api/inventory.
+    escaped_product=$(printf '%s' "$RECV_PRODUCT" | jq -sRr @uri)
+    hist=$(curl -s -u "$AUTH" "$BASE/api/inventory/history/$escaped_product")
+    last_op=$(printf '%s' "$hist" | jq -r '.entries[-1].op')
+    if [[ "$last_op" == "receive" ]]; then
+        pass=$((pass+1))
+        printf 'PASS hist last history op for item %s is "receive"\n' "$RECV_IID"
+    else
+        fail=$((fail+1))
+        printf 'FAIL hist last history op for item %s is "%s" (expected "receive")\n' "$RECV_IID" "$last_op"
+    fi
+
+    # Crossing: server.log must carry a "Restocked email sent" line for this itemId.
+    # Fire-and-forget SMTP, so poll up to 10s.
+    if (( log_readable )); then
+        found=0
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if tail -n "+$((before_cross + 1))" "$LOG" \
+                    | grep -qE "Restocked email sent for item .*#$RECV_IID\b"; then
+                found=1; break
+            fi
+            sleep 1
+        done
+        if (( found )); then
+            pass=$((pass+1))
+            printf 'PASS log crossing receive logged Restocked email for item %s\n' "$RECV_IID"
+        else
+            fail=$((fail+1))
+            printf 'FAIL log no Restocked email line for item %s in server.log within 10s\n' "$RECV_IID"
+        fi
+    else
+        printf 'SKIP log Restocked crossing check — %s not readable\n' "$LOG"
+    fi
+
+    # Non-crossing: pre is now above threshold, so a second receive must NOT fire.
+    if (( log_readable )); then before_nocross=$(wc -l < "$LOG"); fi
+    curl -s -b "$CK" -X POST --data-urlencode "delta=1" \
+        "$BASE/api/me/items/$RECV_IID/receive" >/dev/null
+    sleep 5
+    if (( log_readable )); then
+        if tail -n "+$((before_nocross + 1))" "$LOG" \
+                | grep -qE "Restocked email sent for item .*#$RECV_IID\b"; then
+            fail=$((fail+1))
+            printf 'FAIL log non-crossing receive on item %s re-fired Restocked email\n' "$RECV_IID"
+        else
+            pass=$((pass+1))
+            printf 'PASS log non-crossing receive on item %s did not re-fire Restocked email\n' "$RECV_IID"
+        fi
+    else
+        printf 'SKIP log Restocked non-crossing check — %s not readable\n' "$LOG"
+    fi
+
+    # Restore so repeated runs don't drift inventory.
+    curl -s -b "$CK" -X PUT --data-urlencode "quantity=$RECV_ORIG_QTY" \
+        "$BASE/api/me/items/$RECV_IID/quantity" >/dev/null
+fi
+
 # --- /api/customer/get pagination -------------------------------
 
 hdr_body=$(curl -s -D - -b "$CK" "$BASE/api/customer/get?limit=20&offset=0")
@@ -445,6 +567,15 @@ if [[ -n "${IID:-}" ]]; then
         "curl -b $MOLLY_CK -X PUT -d quantity=5 $BASE/api/me/items/$IID/quantity"
     check_json_message "Molly PUT /api/me/items returns 'superuser privilege required'" \
         "superuser privilege required" "$body" "see above"
+fi
+
+# Non-superuser gated on /api/me/items/{id}/receive
+if [[ -n "${RECV_IID:-}" ]]; then
+    resp=$(curl -s -w $'\n%{http_code}' -b "$MOLLY_CK" -X POST \
+        --data-urlencode "delta=5" "$BASE/api/me/items/$RECV_IID/receive")
+    body=$(printf '%s' "$resp" | head -n -1); st=$(printf '%s' "$resp" | tail -n1)
+    check "Molly POST /api/me/items/$RECV_IID/receive 403" 403 "$st" "$body" \
+        "curl -b $MOLLY_CK -X POST -d delta=5 $BASE/api/me/items/$RECV_IID/receive"
 fi
 
 # Ownership gate on /api/customer/update/{id}: Molly can't touch Steve's customers → 404.
