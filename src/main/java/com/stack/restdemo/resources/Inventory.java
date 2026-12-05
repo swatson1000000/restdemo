@@ -13,6 +13,7 @@ import java.util.List;
 import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
+import jakarta.enterprise.context.Dependent;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.ws.rs.Consumes;
@@ -31,6 +32,7 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.SecurityContext;
 
 @Path("inventory")
+@Dependent
 public class Inventory {
 
     private static final String TABLE = "\"REST\".inventory";
@@ -53,6 +55,19 @@ public class Inventory {
         if (security == null) return "anonymous";
         Principal p = security.getUserPrincipal();
         return p == null ? "anonymous" : p.getName();
+    }
+
+    /** True when a current, non-deleted inventory row exists for {@code itemId}. */
+    boolean itemExists(long itemId) throws SQLException {
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT 1 FROM " + TABLE
+                             + " WHERE is_current AND product IS NOT NULL AND item_id = ?")) {
+            ps.setLong(1, itemId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     @POST

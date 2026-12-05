@@ -11,6 +11,7 @@ import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
 import jakarta.ejb.EJB;
+import jakarta.inject.Inject;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 import jakarta.ws.rs.Consumes;
@@ -40,6 +41,12 @@ public class MyCustomers {
     @EJB
     private Shipped shippedNotifier;
 
+    @EJB
+    private LowStock lowStockNotifier;
+
+    @Inject
+    private Inventory inventory;
+
     @Context
     private HttpServletRequest request;
 
@@ -49,6 +56,14 @@ public class MyCustomers {
 
     void setRequest(HttpServletRequest request) {
         this.request = request;
+    }
+
+    void setInventory(Inventory inventory) {
+        this.inventory = inventory;
+    }
+
+    void setLowStockNotifier(LowStock lowStockNotifier) {
+        this.lowStockNotifier = lowStockNotifier;
     }
 
     String sessionUser() {
@@ -312,16 +327,9 @@ public class MyCustomers {
                     }
                 }
             }
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT 1 FROM " + INVENTORY
-                            + " WHERE is_current AND product IS NOT NULL AND item_id = ?")) {
-                ps.setLong(1, itemId);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (!rs.next()) {
-                        return Response.status(Response.Status.BAD_REQUEST)
-                                .entity(new Message("item " + itemId + " does not exist")).build();
-                    }
-                }
+            if (!inventory.itemExists(itemId)) {
+                return Response.status(Response.Status.BAD_REQUEST)
+                        .entity(new Message("item " + itemId + " does not exist")).build();
             }
             try (PreparedStatement ps = c.prepareStatement(
                     "INSERT INTO " + ORDERS
@@ -487,8 +495,9 @@ public class MyCustomers {
 
                 String product;
                 int stock;
+                int reorderAt;
                 try (PreparedStatement ps = c.prepareStatement(
-                        "SELECT product, quantity FROM " + INVENTORY
+                        "SELECT product, quantity, reorder_at FROM " + INVENTORY
                                 + " WHERE is_current AND item_id = ? FOR UPDATE")) {
                     ps.setLong(1, itemId);
                     try (ResultSet rs = ps.executeQuery()) {
@@ -500,6 +509,7 @@ public class MyCustomers {
                         }
                         product = rs.getString("product");
                         stock = rs.getInt("quantity");
+                        reorderAt = rs.getInt("reorder_at");
                     }
                 }
                 if (product == null) {
@@ -617,6 +627,11 @@ public class MyCustomers {
                 c.commit();
                 shippedNotifier.sendShippedEmail(customerName, product, itemId,
                         shipQty, orderQty, balanceOrderId, shippedAt.toInstant());
+                int postStock = stock - shipQty;
+                if (reorderAt > 0 && stock > reorderAt && postStock <= reorderAt) {
+                    lowStockNotifier.sendLowStockEmail(product, itemId, postStock,
+                            reorderAt, username, shippedAt.toInstant());
+                }
                 String msg = "Order " + orderId + " shipped ("
                         + shipQty + " of " + product + ")";
                 if (balanceOrderId != null) {

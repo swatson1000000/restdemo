@@ -13,6 +13,7 @@ import java.util.List;
 import javax.sql.DataSource;
 
 import jakarta.annotation.Resource;
+import jakarta.inject.Inject;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.ws.rs.Consumes;
@@ -45,12 +46,26 @@ public class Orders {
     @Context
     private SecurityContext security;
 
+    @Inject
+    private Customers customers;
+
+    @Inject
+    private Inventory inventory;
+
     void setDataSource(DataSource ds) {
         this.ds = ds;
     }
 
     void setSecurityContext(SecurityContext ctx) {
         this.security = ctx;
+    }
+
+    void setCustomers(Customers customers) {
+        this.customers = customers;
+    }
+
+    void setInventory(Inventory inventory) {
+        this.inventory = inventory;
     }
 
     private String currentUser() {
@@ -64,6 +79,12 @@ public class Orders {
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
     public Response add(@NotNull @Valid OrderCreate body) throws SQLException {
+        if (!customers.customerExists(body.customerId())) {
+            return bad("customerId " + body.customerId() + " does not exist");
+        }
+        if (!inventory.itemExists(body.itemId())) {
+            return bad("itemId " + body.itemId() + " does not exist");
+        }
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      "INSERT INTO " + TABLE

@@ -66,6 +66,7 @@ Table `"REST".inventory`:
 | `is_current`     | boolean       | TRUE on exactly one row per `item_id`      |
 | `quantity`       | integer       | NOT NULL DEFAULT 0                         |
 | `price`          | numeric(10,2) | NOT NULL DEFAULT 0                         |
+| `reorder_at`     | integer       | NOT NULL DEFAULT 0. Low-stock threshold; `0` disables the alert for that row. Carried forward on every `op` so the setting survives rename/quantity/price edits and a delete→restore round-trip. Drives `/inventory/low` and the red row highlighting in `inventory.html`. |
 | `changed_by`     | text          | NOT NULL DEFAULT `'anonymous'`; filled from `SecurityContext.getUserPrincipal()` on each insert. With auth enabled this is the authenticated username (`alice`, `bob`, ...). |
 
 Schema-level invariants:
@@ -90,12 +91,13 @@ the shape `{"message": "..."}`.
 
 | Method | Path                 | Request body        | 200 body            | Notes                                                     |
 |--------|----------------------|---------------------|---------------------|-----------------------------------------------------------|
-| POST   | `/add`               | `Product`           | `Product` echo      | `quantity`/`price` default to 0.                          |
+| POST   | `/add`               | `ProductCreate`     | `Product` echo      | `quantity`/`price`/`reorderAt` default to 0.              |
 | GET    | `/get`               | —                   | `[Product]`         | Current, non-deleted rows, ordered by `item_id`.          |
 | GET    | `/get_deleted`       | —                   | `[ProductSnapshot]` | All `is_current` rows; deleted rows surface `previous_value` as `product` with `"deleted": true`. |
-| PUT    | `/update/{product}`  | `Product` (partial) | `Message`           | `COALESCE(?, col)`: nulls = unchanged.                    |
-| DELETE | `/delete/{product}`  | —                   | `Message`           | Appends an `op=delete` row with `product=NULL`, carrying forward `quantity`/`price`. |
-| POST   | `/restore/{product}` | —                   | `Message`           | Finds the deleted row for `product` and reinstates it; carries forward `quantity`/`price` from the delete row. |
+| GET    | `/low`               | —                   | `[Product]`         | Current, non-deleted rows where `reorder_at > 0 AND quantity <= reorder_at`, ordered by deficit (most-under first), then product name. Paginated via `?limit` (`[1, 1000]`, default `100`) and `?offset` (`>= 0`, default `0`); `X-Total-Count` header. |
+| PUT    | `/update/{product}`  | `Product` (partial) | `Message`           | `COALESCE(?, col)`: nulls = unchanged. Accepts `reorderAt` (rejected with 400 if `< 0`). |
+| DELETE | `/delete/{product}`  | —                   | `Message`           | Appends an `op=delete` row with `product=NULL`, carrying forward `quantity`/`price`/`reorder_at`. |
+| POST   | `/restore/{product}` | —                   | `Message`           | Finds the deleted row for `product` and reinstates it; carries forward `quantity`/`price`/`reorder_at` from the delete row. |
 | GET    | `/history/{product}` | —                   | `HistoryResponse`   | All rows for the resolved `item_id`, in insert order.     |
 
 Service endpoints (not under the inventory base):
@@ -108,8 +110,9 @@ Service endpoints (not under the inventory base):
 ### Response shapes
 
 ```json
-Product           { "product": "apple",  "quantity": 3, "price": 1.99 }
-ProductSnapshot   { "product": "apple",  "quantity": 3, "price": 1.99, "deleted": false }
+Product           { "product": "apple",  "quantity": 3, "price": 1.99, "reorderAt": 0 }
+ProductCreate     { "product": "apple",  "quantity": 3, "price": 1.99, "reorderAt": 0 }
+ProductSnapshot   { "product": "apple",  "quantity": 3, "price": 1.99, "reorderAt": 0, "deleted": false }
 Message           { "message": "Product: apple updated" }
 Health            { "status": "UP", "db": "UP" }
 ```
@@ -122,19 +125,19 @@ Health            { "status": "UP", "db": "UP" }
   "entries": [
     { "seq": 1, "op": "add",     "at": "2026-11-30T04:01:10.987Z",
                                  "to":   "apple",
-                                 "quantity": 5, "price": 1.99,
+                                 "quantity": 5, "price": 1.99, "reorderAt": 0,
                                  "changedBy": "anonymous" },
     { "seq": 2, "op": "update",  "at": "...",
                                  "from": "apple",    "to": "apple_v2",
-                                 "quantity": 5, "price": 1.99,
+                                 "quantity": 5, "price": 1.99, "reorderAt": 0,
                                  "changedBy": "anonymous" },
     { "seq": 3, "op": "delete",  "at": "...",
                                  "from": "apple_v2",
-                                 "quantity": 5, "price": 1.99,
+                                 "quantity": 5, "price": 1.99, "reorderAt": 0,
                                  "changedBy": "anonymous" },
     { "seq": 4, "op": "restore", "at": "...",
                                  "to":   "apple_v2",
-                                 "quantity": 5, "price": 1.99,
+                                 "quantity": 5, "price": 1.99, "reorderAt": 0,
                                  "changedBy": "anonymous" }
   ]
 }
@@ -151,7 +154,7 @@ Health            { "status": "UP", "db": "UP" }
 
 | Status | When                                                        |
 |--------|-------------------------------------------------------------|
-| 400    | Bean Validation failure on `/add` (`"product must not be blank"`, `"quantity must be greater than or equal to 0"`, `"price must be greater than or equal to 0.0"`); resource-level checks on `/update` (`"At least one of product, quantity, price must be supplied"`); pagination out-of-range (`limit` not in `[1, 1000]`, `offset < 0`). |
+| 400    | Bean Validation failure on `/add` (`"product must not be blank"`, `"quantity must be greater than or equal to 0"`, `"price must be greater than or equal to 0.0"`, `"reorderAt must be greater than or equal to 0"`); resource-level checks on `/update` (`"At least one of product, quantity, price, reorderAt must be supplied"`, `"reorderAt must be >= 0"`); pagination out-of-range (`limit` not in `[1, 1000]`, `offset < 0`) on `/get` and `/low`. |
 | 401    | Missing or wrong BASIC credentials on any `/api/inventory/*` call. Enforced by GlassFish before the resource is reached, so the body is GlassFish's HTML error page, not `Message`. |
 | 404    | No current row matches the path product; restore target not currently deleted |
 | 409    | Unique-violation on insert (duplicate current product). Message is `"resource already exists"`. |
@@ -347,9 +350,12 @@ Table `"REST".orders`:
 logical identity columns on the parent tables. Those columns are not
 unique (the append-only pattern keeps many rows per logical id), so a
 Postgres `FOREIGN KEY` constraint cannot target them. Referential
-integrity is the app's responsibility, and `/add` does not currently
-validate that the referenced customer/item exist — passing bogus ids
-succeeds and writes an orphan row.
+integrity is the app's responsibility: `/api/orders/add` and
+`/api/me/customers/{customerId}/orders` both reject unknown ids with
+400 before inserting, delegating the existence check to
+`Customers.customerExists` / `Inventory.itemExists` (one place per
+table — no duplicated SQL). The MyCustomers path adds an ownership
+check (`WHERE username = ?`) on top so 404 covers "not yours."
 
 **Mutable, not append-only.** Updates, ships, and cancels are plain
 `UPDATE`s; the BEFORE-UPDATE trigger rewrites `changed_at`, so every
@@ -359,7 +365,7 @@ modification is timestamped automatically.
 
 | Method | Path             | Request body   | 200 body   | Notes                                                                 |
 |--------|------------------|----------------|------------|-----------------------------------------------------------------------|
-| POST   | `/add`           | `OrderCreate`  | `Order`    | Requires `customerId`, `itemId`, `quantity` — all must be `>= 1`. Returns the generated `orderId` with `dateOrdered=now()`, `dateShipped=null`, `cancelled=false`. |
+| POST   | `/add`           | `OrderCreate`  | `Order`    | Requires `customerId`, `itemId`, `quantity` — all must be `>= 1`. Soft-FK-validated: 400 `"customerId N does not exist"` / `"itemId N does not exist"` when either does not match a current, non-deleted row (delegates to `Customers.customerExists` / `Inventory.itemExists`, no inline SQL). Returns the generated `orderId` with `dateOrdered=now()`, `dateShipped=null`, `cancelled=false`. |
 | GET    | `/get`           | —              | `[Order]`  | List; filters `?customerId`, `?itemId`, `?status=shipped\|pending\|cancelled`; `?limit`/`?offset` with same bounds as inventory; `X-Total-Count` header. |
 | GET    | `/get/{id}`      | —              | `Order`    | Single order by `id`. 404 if missing.                                 |
 | PUT    | `/update/{id}`   | `OrderUpdate`  | `Message`  | Only `quantity` is updatable. 409 if the order is already shipped or cancelled. |
@@ -398,7 +404,7 @@ Same `{"message": "..."}` shape as the other resources:
 
 | Status | When                                                                                                    |
 |--------|---------------------------------------------------------------------------------------------------------|
-| 400    | Bean Validation on `/add` (`customerId`/`itemId`/`quantity` null or `< 1`); `/update` with missing `quantity` or `quantity < 1`; `?status` not one of `shipped`/`pending`/`cancelled`; pagination out-of-range. |
+| 400    | Bean Validation on `/add` (`customerId`/`itemId`/`quantity` null or `< 1`); soft-FK validation on `/add` (`customerId N does not exist`, `itemId N does not exist` — customerId error fires first when both are missing); `/update` with missing `quantity` or `quantity < 1`; `?status` not one of `shipped`/`pending`/`cancelled`; pagination out-of-range. |
 | 401    | Missing or wrong BASIC credentials.                                                                      |
 | 404    | No order with the given `id` (on `get/{id}`, `update`, `delete`, `ship`, `cancel`).                      |
 | 409    | `/update`, `/ship`, `/cancel` on an order in an incompatible state. Body carries a specific reason, e.g. `"Order 1 already shipped; cannot be shipped"` or `"Order 1 is cancelled; cannot be updated"`. |
@@ -554,7 +560,8 @@ down to what the logged-in user owns.
 | GET    | `/api/me/customers`                            | —                | `[MyCustomer]`  | The caller's customers. Also emits an `X-Superuser: true\|false` response header, read from the session attribute set at login. Used by `maintenance.html` to decide whether to show the Inventory and Customers tiles. LEFT JOINs orders for per-customer `orderCount`, `pendingCount`, `shippedCount`, and `cancelledCount` (computed with `COUNT(...) FILTER (...)`; the three filtered counts partition `orderCount`). Ordered by `last_name, first_name, customer_id`. `X-Logged-In-As` response header. |
 | GET    | `/api/me/customers/{customerId}/orders`        | —                | `[MyOrder]`     | Ownership-checked. LEFT JOINs `inventory` for `itemName` and `inStock` (both NULL if the item has been deleted; `inStock` is the current inventory quantity otherwise). `X-Customer-Name` response header carries `"<first> <last>"`. 404 if the customer is not the caller's. |
 | GET    | `/api/me/items`                                | —                | `[MyItem]`      | All current, non-deleted inventory rows, ordered by `product`. Optional `?limit` (`[1, 1000]`) and `?offset` (`>= 0`) query parameters page the result; the unpaginated count is returned in the `X-Total-Count` header. Used by `new-order.html` (unpaginated) and `inventory.html` (20/page). |
-| PUT    | `/api/me/items/{itemId}/quantity`              | form: `quantity` | `Message`       | Session-gated, **superuser-gated**. 403 `"superuser privilege required"` for non-superusers. Appends an `op=update` inventory row with the new `quantity` (product/price carried forward, `changed_by = session user`); the `inv_make_current` trigger flips `is_current`. 400 on `quantity < 0` or missing; 404 if no current, non-deleted row matches `itemId`. |
+| PUT    | `/api/me/items/{itemId}/quantity`              | form: `quantity` | `Message`       | Session-gated, **superuser-gated**. 403 `"superuser privilege required"` for non-superusers. Appends an `op=update` inventory row with the new `quantity` (product/price/`reorder_at` carried forward, `changed_by = session user`); the `inv_make_current` trigger flips `is_current`. 400 on `quantity < 0` or missing; 404 if no current, non-deleted row matches `itemId`. |
+| PUT    | `/api/me/items/{itemId}/reorder_at`            | form: `reorderAt`| `Message`       | Session-gated, **superuser-gated**. 403 `"superuser privilege required"` for non-superusers. Appends an `op=update` inventory row with the new `reorder_at` (product/quantity/price carried forward, `changed_by = session user`); the `inv_make_current` trigger flips `is_current`. Passing `0` disables the low-stock alert for that row. 400 on `reorderAt < 0` or missing; 404 if no current, non-deleted row matches `itemId`. Called from the Reorder-at column editor in `inventory.html`. |
 | POST   | `/api/me/customers/{customerId}/orders`        | form: `itemId`, `quantity` | `Message` | Owner-gated order create. 400 if `itemId`/`quantity < 1` or the item does not exist; 404 if the customer is not yours. `changed_by` = session username. Response is `Message` carrying the new order id (`"Order N created"`). |
 | PUT    | `/api/me/orders/{orderId}/quantity`            | form: `quantity` | `Message`       | 400 if `quantity < 1`. Owner-gated; 404 if the order's customer is not yours, 409 if it is already shipped or cancelled. |
 | POST   | `/api/me/orders/{orderId}/ship`                | optional `?shipQuantity=N`, optional `?balanceAsNewOrder=true` | `Message`       | Transactional. Owner-gated. Verifies the order is pending, locks the order and the current inventory row, decrements inventory by the ship quantity (appends an `op=update` inventory row carrying product/price forward), then flips `date_shipped = now()`. Without `shipQuantity`: ships the full order quantity. Returns 409 `ShipConflict` `{"message","available","ordered"}` if stock is 0, less than the ordered quantity, or if the inventory item has been deleted — the caller can retry with `?shipQuantity=N` ≤ `available`. With `shipQuantity`: also updates `orders.quantity` to `N` before shipping. If `balanceAsNewOrder=true` is also set and `N < orderQty`, inserts a new pending orders row (same `customer_id`, `item_id`, `quantity = orderQty - N`, `changed_by = session user`) inside the same transaction and appends `"; balance of K queued as order M"` to the response message. 400 if `shipQuantity < 1` or `shipQuantity > orderQty`; 404 if not yours; 409 if already shipped/cancelled. |
@@ -581,7 +588,7 @@ MyOrder       { "orderId": 12, "itemId": 138, "itemName": "2x6x8 SPF",
                 "dateShipped": "2026-11-24T02:51:04Z",
                 "cancelled": false }
 MyItem        { "itemId": 162, "product": "100ft Garden Hose",
-                "quantity": 46, "price": 44.99 }
+                "quantity": 46, "price": 44.99, "reorderAt": 10 }
 ShipConflict  { "message": "only 3 100ft Garden Hose in inventory (ordered 10)",
                 "available": 3, "ordered": 10 }
 ```
@@ -620,7 +627,7 @@ covers the case where the session expires mid-page.
 | `http://hal9000:8080/restdemo/maintenance.html`      | Menu of maintenance tools. **Change password** is visible to every session user. **Inventory** and **Customers** tiles are rendered only when the `X-Superuser` header on `/api/me/customers` is `true`; non-superusers (e.g. Molly) see a small note "Inventory and Customer maintenance require superuser access." If the URL contains `?denied=1`, a yellow banner explains that the user was redirected back here from a superuser-only page. **← Back to My Customers** returns to `landing.html`. |
 | `http://hal9000:8080/restdemo/password.html`         | Change-password form. Three password inputs (**current**, **new**, **confirm new**); the UI rejects mismatched confirmations and new=current client-side, then POSTs form-encoded to `/api/user/password`. Success message is inline; 401 messages that indicate a lost session (`"not logged in"`, `"authentication required"`, `"session login required"`) redirect to `login.html`; other 401s (wrong current password) render inline. Includes a **← Back to Maintenance** button. |
 | `http://hal9000:8080/restdemo/customers.html`        | Superuser-only; non-superusers landing here (via direct URL) are redirected to `maintenance.html?denied=1`. Paginated customer-maintenance view, 20 rows per page, scoped to the session user's customers. Columns: **ID**, **First name**, **Last name**, **Address**, **Age** — every non-ID cell is clickable and opens a `prompt()` to edit that single field. Client-side guards: blank `firstName`/`lastName` rejected, `age` must be integer in `[0, 150]`. Fetches `GET /api/customer/get?limit=20&offset=N` (session-auth → owner-scoped); saves via `PUT /api/customer/update/{id}` with the edited field as JSON. Success message shown inline; the page reloads so the new value appears. Empty `address` cells display a muted `add address` hint. Pager mirrors `inventory.html` (Prev / Next / `page X of Y`). Includes a **← Back to Maintenance** button. |
-| `http://hal9000:8080/restdemo/inventory.html`        | Superuser-only; non-superusers are redirected to `maintenance.html?denied=1`. Paginated inventory view, 20 rows per page. Columns: **Product**, **Price**, **Quantity** (clickable → `prompt()` to edit; PUTs to `/api/me/items/{id}/quantity` with the new value). Pager with **← Prev** / **Next →** and a `page X of Y` indicator; counts line reads `N items; showing from–to`. Fetches use `cache: 'no-store'` so updates on other tabs are visible on reload. 401 redirects to `login.html`; validation errors (`quantity must be >= 0`) render inline. Includes a **← Back to Maintenance** button. |
+| `http://hal9000:8080/restdemo/inventory.html`        | Superuser-only; non-superusers are redirected to `maintenance.html?denied=1`. Paginated inventory view, 20 rows per page. Columns: **Product**, **Price**, **Quantity** (clickable → `prompt()` to edit; PUTs to `/api/me/items/{id}/quantity`), **Reorder at** (clickable → `prompt()` to edit; PUTs to `/api/me/items/{id}/reorder_at`; `0` disables the alert and renders as a muted `—`). Rows where `reorder_at > 0 AND quantity <= reorder_at` get a red tint, bold quantity, and a per-page "N low-stock items on this page" legend. Pager with **← Prev** / **Next →** and a `page X of Y` indicator; counts line reads `N items; showing from–to`. Fetches use `cache: 'no-store'` so updates on other tabs are visible on reload. 401 redirects to `login.html`; validation errors (`quantity must be >= 0`, `reorderAt must be >= 0`) render inline. Includes a **← Back to Maintenance** button. |
 | `http://hal9000:8080/restdemo/customer-orders.html`  | `?customerId=X`. Title is driven by `X-Customer-Name`. Columns: Order ID, Item (name), Qty (clickable → `prompt()` to edit; followed by a muted `(N in stock)` hint — or `(item deleted)` when `inStock == null`), Ordered, Shipped, Status, actions. Pending rows: **Ship** + **Cancel**. Cancelled rows: **Uncancel**. Shipped rows: disabled Cancel. **Ship** confirms, calls `/api/me/orders/{id}/ship`; on a 409 `ShipConflict` with `available > 0` prompts "Only N in inventory (ordered M). Ship N now and queue a new pending order for the remaining K?" and retries with `?shipQuantity=N&balanceAsNewOrder=true` so the balance survives as its own pending order. On the partial-ship success path the response message is alerted and the page is hard-refreshed (`window.location.reload()`) so the new pending order is visible in the default "pending only" view. On `available == 0` alerts "Cannot ship… none in inventory." Defaults to **pending only**; the full result set is kept client-side and re-rendered. Count line reads `N pending (M cancelled or shipped)` — the "M" count is all non-pending rows (shipped + cancelled). Bottom row: **← Back to My Customers** and a toggle button — **Show all orders (M cancelled or shipped)** (reveals shipped + cancelled rows) which flips to **Show pending only** when expanded. The toggle hides itself when there are no non-pending rows to reveal. |
 | `http://hal9000:8080/restdemo/new-order.html`        | `?customerId=X`. Title is driven by `X-Customer-Name`. Item `<select>` populated from `/api/me/items` (`product ($price, N in stock)`), quantity input capped at the selected item's current stock (`<input max=N>`, re-synced on every dropdown change; stale values clamp down), **Create order** submit (disabled with "Selected item is out of stock." when stock is 0), and a **← Back to My Customers** button. The `/api/me/items` fetch uses `cache: 'no-store'` so each landing re-reads current stock. On success, redirects back to `landing.html`. The cap is UI-only — `/api/me/customers/{customerId}/orders` does not reject `quantity > stock`. |
 | `http://hal9000:8080/restdemo/add-customer.html`     | New-customer form linked from the **Add New Customer** button on `landing.html`. Fields: **First name**, **Last name**, **Address** (optional), **Age**. Client-side guards: `firstName`/`lastName` non-blank, `age` integer in `[0, 150]`. POSTs JSON to `/api/customer/add` (session-auth → `Customers.add` auto-sets `username = session user` and `changed_by = session user`); on 401 redirects to `login.html`; on other errors shows `data.message` inline. On success redirects to `landing.html` so the new row is visible. |
@@ -639,6 +646,25 @@ new balance order id when one was created. The send is
 fire-and-forget — any `MessagingException` (bad credentials, DNS,
 timeout) is logged at `WARNING` and does not affect the shipped
 response the caller sees.
+
+## Low-stock email
+
+Same ship path, right after the shipped-order send. `MyCustomers`
+compares the pre-ship stock (captured under `SELECT ... FOR UPDATE`
+alongside `product` and `reorder_at`) to the post-ship value; if the
+ship crossed the reorder-at threshold — `reorder_at > 0 AND preStock >
+reorder_at AND postStock <= reorder_at` — it calls
+`LowStock.sendLowStockEmail(itemName, itemId, newQuantity, threshold,
+triggeredBy, at)` (another `@Asynchronous @Stateless` EJB) which sends
+a plain-text alert to the same address through the same `mail/restdemo`
+resource. Subject: `Low stock: <item> (#<id>) - <N> remaining (threshold
+<T>)`. Only the crossing ship fires an email — subsequent ships that
+leave stock at or below threshold stay silent until a replenish lifts
+it back above, which keeps the inbox usable during a sell-down. Admin
+quantity edits via `/api/me/items/{id}/quantity` are intentionally not
+covered; the superuser setting the value already sees the red row.
+Send is fire-and-forget (same `MessagingException` → `WARNING`
+pattern as the shipped email).
 
 Mail goes out through a GlassFish JNDI `mail-resource` named
 `mail/restdemo`:
@@ -691,6 +717,19 @@ password required`; you must generate a 16-char app password at
 - API spec:
   `curl https://swatson-home.duckdns.org/restdemo/openapi.json` (static,
   hand-maintained; update it when adding or changing endpoints).
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and PR to `main`:
+`actions/setup-java@v4` (Temurin 17, Maven cache) → `mvn -B -ntp package`.
+Package (not `verify`) is used because the `exec-maven-plugin` deploy is
+bound to the `integration-test` phase and needs a running GlassFish, which
+the GitHub runner doesn't have. The surefire phase still runs, so all
+JUnit tests execute on every push.
+
+Two deprecation warnings currently fire (non-fatal): `actions/checkout@v4`
+and `actions/setup-java@v4` target Node.js 20 and are auto-forced to
+Node 24, and `setup-java@v4` is superseded by `@v5`. Bump when convenient.
 
 ## Public HTTPS
 

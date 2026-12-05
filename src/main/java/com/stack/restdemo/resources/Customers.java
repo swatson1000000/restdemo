@@ -252,6 +252,19 @@ public class Customers {
         ListResult(List<T> rows, long total) { this.rows = rows; this.total = total; }
     }
 
+    /** True when a current, non-deleted customer exists for {@code customerId}. */
+    boolean customerExists(long customerId) throws SQLException {
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT 1 FROM " + TABLE
+                             + " WHERE is_current AND first_name IS NOT NULL AND customer_id = ?")) {
+            ps.setLong(1, customerId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
     long addCustomer(String firstName, String lastName, String address, Integer age,
                      String changedBy, String ownerUsername) throws SQLException {
         try (Connection c = ds.getConnection();
