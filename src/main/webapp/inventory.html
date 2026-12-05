@@ -32,9 +32,10 @@
                           vertical-align: middle; }
         .status { color: #b91c1c; padding: 0.5rem 0; min-height: 1.2em; }
         .status.ok { color: #15803d; }
-        a.qty, a.reorder { color: #2563eb; text-decoration: none; }
-        a.qty:hover, a.reorder:hover { text-decoration: underline; }
+        a.qty, a.reorder, a.receive { color: #2563eb; text-decoration: none; }
+        a.qty:hover, a.reorder:hover, a.receive:hover { text-decoration: underline; }
         a.reorder.unset { color: #6b7280; }
+        td.receive { text-align: center; }
         .pager { display: flex; gap: 0.5rem; align-items: center;
                  margin-top: 1rem; max-width: 900px; }
         .pager .spacer { flex: 1; }
@@ -63,7 +64,7 @@
     <table id="items" hidden>
         <thead>
             <tr><th>Product</th><th>Price</th><th class="qty">Quantity</th>
-                <th class="reorder">Reorder at</th></tr>
+                <th class="reorder">Reorder at</th><th class="receive">Receive</th></tr>
         </thead>
         <tbody></tbody>
     </table>
@@ -182,16 +183,19 @@ function render(items) {
               + '" data-reorder="' + esc(it.reorderAt)
               + '" data-name="' + esc(it.product) + '">'
               + (unset ? '—' : esc(it.reorderAt)) + '</a></td>'
+            + '<td class="receive"><a class="receive" href="#"'
+              + ' data-id="' + esc(it.itemId)
+              + '" data-name="' + esc(it.product) + '">+ receive</a></td>'
             + '</tr>';
     }).join('');
     table.hidden = false;
 }
 
-async function putField(path, field, value, errLabel) {
+async function submitField(method, path, field, value, errLabel) {
     let res;
     try {
         res = await fetch(path, {
-            method: 'PUT',
+            method: method,
             headers: { 'Accept': 'application/json',
                        'Content-Type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({ [field]: String(value) })
@@ -205,9 +209,10 @@ async function putField(path, field, value, errLabel) {
 }
 
 tbody.addEventListener('click', async (ev) => {
-    const qLink = ev.target.closest('a.qty');
-    const rLink = ev.target.closest('a.reorder');
-    if (!qLink && !rLink) return;
+    const qLink  = ev.target.closest('a.qty');
+    const rLink  = ev.target.closest('a.reorder');
+    const recLink = ev.target.closest('a.receive');
+    if (!qLink && !rLink && !recLink) return;
     ev.preventDefault();
 
     if (qLink) {
@@ -222,8 +227,23 @@ tbody.addEventListener('click', async (ev) => {
             return;
         }
         if (String(n) === current) return;
-        await putField('api/me/items/' + encodeURIComponent(itemId) + '/quantity',
-                       'quantity', n, 'Update');
+        await submitField('PUT', 'api/me/items/' + encodeURIComponent(itemId) + '/quantity',
+                          'quantity', n, 'Update');
+        return;
+    }
+
+    if (recLink) {
+        const itemId = recLink.getAttribute('data-id');
+        const name = recLink.getAttribute('data-name');
+        const input = window.prompt('Receive how many ' + name + '?', '1');
+        if (input == null) return;
+        const n = Number(input);
+        if (!Number.isInteger(n) || n < 1) {
+            setStatus('Delta must be a positive integer.');
+            return;
+        }
+        await submitField('POST', 'api/me/items/' + encodeURIComponent(itemId) + '/receive',
+                          'delta', n, 'Receive');
         return;
     }
 
@@ -239,8 +259,8 @@ tbody.addEventListener('click', async (ev) => {
         return;
     }
     if (String(n) === current) return;
-    await putField('api/me/items/' + encodeURIComponent(itemId) + '/reorder_at',
-                   'reorderAt', n, 'Update');
+    await submitField('PUT', 'api/me/items/' + encodeURIComponent(itemId) + '/reorder_at',
+                      'reorderAt', n, 'Update');
 });
 
 prev.addEventListener('click', () => { offset = Math.max(0, offset - PAGE); load(); });
