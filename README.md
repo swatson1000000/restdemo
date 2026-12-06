@@ -1,6 +1,7 @@
 # restdemo
 
 [![CI](https://github.com/swatson1000000/restdemo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/swatson1000000/restdemo/actions/workflows/ci.yml)
+[![SpotBugs](https://img.shields.io/badge/SpotBugs-enabled-6DB33F?logo=openjdk&logoColor=white)](https://spotbugs.github.io/)
 
 A JAX-RS CRUD service backed by Postgres. Three REST resources:
 **inventory** (products) and **customer** (people) use an append-only
