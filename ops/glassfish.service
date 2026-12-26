@@ -1,0 +1,17 @@
+[Unit]
+Description=GlassFish 8 (domain1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+# Wait up to 180s for Postgres; restdemo fails to load (404) if it is unreachable. "-" = start anyway on timeout.
+ExecStartPre=-/usr/bin/timeout 180 /usr/bin/bash -c 'until /usr/bin/timeout 3 /usr/bin/bash -c "</dev/tcp/deepthought/5432" 2>/dev/null; do sleep 2; done'
+ExecStart=/usr/local/glassfish8/bin/asadmin start-domain domain1
+ExecStop=/usr/local/glassfish8/bin/asadmin stop-domain domain1
+ExecReload=/usr/local/glassfish8/bin/asadmin restart-domain domain1
+TimeoutStartSec=300
+User=root
+
+[Install]
+WantedBy=multi-user.target
